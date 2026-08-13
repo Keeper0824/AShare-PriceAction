@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.deps/
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+reports/*.json
+reports/*.md
+!reports/.gitkeep
+cache/
+data/*.db
+data/*.db-shm
+data/*.db-wal
+*.log

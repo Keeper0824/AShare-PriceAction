@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>PA Rule · 模拟交易中心</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <svg class="svg-sprite" aria-hidden="true">
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></symbol>
+    <symbol id="i-radar" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><path d="M12 3v18M3 12h18M12 12l6-6"/></symbol>
+    <symbol id="i-wallet" viewBox="0 0 24 24"><path d="M3 7.5A2.5 2.5 0 015.5 5H18a2 2 0 012 2v12H5a2 2 0 01-2-2z"/><path d="M3 9h17M15 13h6v4h-6a2 2 0 010-4z"/></symbol>
+    <symbol id="i-orders" viewBox="0 0 24 24"><path d="M7 3h10a2 2 0 012 2v16H5V5a2 2 0 012-2z"/><path d="M8 8h8M8 12h8M8 16h5"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 19V5M4 19h16"/><path d="M7 15l4-4 3 2 5-7"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19 13.5v-3l-2-.7-.7-1.7.9-1.9-2.1-2.1-1.9.9-1.7-.7L10.5 2h-3l-.7 2-1.7.7-1.9-.9-2.1 2.1.9 1.9-.7 1.7-2 .7v3l2 .7.7 1.7-.9 1.9 2.1 2.1 1.9-.9 1.7.7.7 2h3l.7-2 1.7-.7 1.9.9 2.1-2.1-.9-1.9.7-1.7z" transform="scale(.82) translate(2.6 2.6)"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 6v5h-5"/><path d="M18.5 9A7 7 0 106 18.2"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5l11 7-11 7z"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="7"/><path d="M16 16l5 5"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l8 3v5c0 5.2-3.4 8.3-8 10-4.6-1.7-8-4.8-8-10V6z"/><path d="M9 12l2 2 4-5"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 9a6 6 0 00-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9z"/><path d="M10 21h4"/></symbol>
+  </svg>
+
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark"><span>PA</span></div>
+        <div><strong>Rule Pilot</strong><small>价格行为控制台</small></div>
+      </div>
+      <div class="paper-chip"><span class="pulse-dot"></span>仅模拟交易</div>
+      <nav class="side-nav">
+        <button class="nav-item active" data-view="overview"><svg><use href="#i-grid"/></svg><span>总览</span></button>
+        <button class="nav-item" data-view="radar"><svg><use href="#i-radar"/></svg><span>市场雷达</span><em id="navSignalCount">0</em></button>
+        <button class="nav-item" data-view="paper"><svg><use href="#i-wallet"/></svg><span>模拟交易</span></button>
+        <button class="nav-item" data-view="orders"><svg><use href="#i-orders"/></svg><span>订单与成交</span></button>
+        <button class="nav-item" data-view="analytics"><svg><use href="#i-chart"/></svg><span>绩效分析</span></button>
+        <button class="nav-item" data-view="settings"><svg><use href="#i-settings"/></svg><span>系统设置</span></button>
+      </nav>
+      <div class="sidebar-note">
+        <svg><use href="#i-shield"/></svg>
+        <div><strong>零实盘权限</strong><p>系统没有真实券商接口，所有委托仅写入本地模拟数据库。</p></div>
+      </div>
+      <div class="sidebar-user">
+        <div class="avatar">T</div>
+        <div><strong>模拟账户 01</strong><small>本地专业版</small></div>
+        <span class="online-dot"></span>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <div class="page-heading">
+          <button id="mobileMenu" class="icon-btn mobile-only"><span>☰</span></button>
+          <div><h1 id="pageTitle">模拟交易总览</h1><p id="pageSubtitle">账户表现 / 市场机会 / 风险控制</p></div>
+        </div>
+        <div class="top-actions">
+          <div class="strategy-state" id="strategyCard" title="当前自动模拟交易策略"><div><small>当前策略</small><strong id="activeStrategy">趋势策略</strong></div></div>
+          <div class="market-state regime-normal" id="marketRegimeCard" title="A500慢速市场状态"><span class="state-dot"></span><div><small id="marketRegimeMeta">A500 · 日K</small><strong id="marketRegimeText">读取中</strong></div></div>
+          <div class="market-state quote-state quote-loading" id="quoteStateCard" title="东方财富 Level-1 秒级快照，不是交易所直连逐笔行情"><span class="state-dot"></span><div><small id="quoteStateMeta">实时行情 · 3秒</small><strong id="quoteStateText">连接中</strong></div></div>
+          <label class="auto-control" title="启用后，每30秒检查盘中价格；新日线收盘后自动重扫并创建模拟条件单">
+            <span><small>规则自动交易</small><strong id="autoText">已暂停</strong></span>
+            <input id="autoToggle" type="checkbox"><i></i>
+          </label>
+          <button class="button secondary" id="refreshBtn"><svg><use href="#i-refresh"/></svg>刷新</button>
+          <button class="button primary" id="scanBtn"><svg><use href="#i-play"/></svg>立即扫描</button>
+        </div>
+      </header>
+
+      <div class="global-banner" id="scanBanner">
+        <div><span class="scan-indicator"></span><strong id="scanMessage">引擎待命</strong><small id="scanMeta">等待读取本地状态</small></div>
+        <span class="simulation-stamp">PAPER TRADING</span>
+      </div>
+
+      <section class="view active" id="view-overview">
+        <div class="kpi-grid">
+          <article class="metric-card accent-purple"><div class="metric-head"><span>总资产</span><i>¥</i></div><strong id="kpiEquity">¥0.00</strong><small id="kpiEquitySub">初始资金 ¥0.00</small><div class="mini-trend up"></div></article>
+          <article class="metric-card"><div class="metric-head"><span>累计收益</span><i class="green">↗</i></div><strong id="kpiPnl">¥0.00</strong><small id="kpiReturn">收益率 0.00%</small></article>
+          <article class="metric-card"><div class="metric-head"><span>历史最大下跌</span><i class="red">⌁</i></div><strong id="kpiDrawdown">0.00%</strong><small>账户曾从高点最多跌多少</small></article>
+          <article class="metric-card"><div class="metric-head"><span>赚亏金额比</span><i class="purple">⌘</i></div><strong id="kpiProfitFactor">—</strong><small>盈利总额 / 亏损总额</small></article>
+          <article class="metric-card"><div class="metric-head"><span>胜率</span><i class="green">◎</i></div><strong id="kpiWinRate">0.00%</strong><small id="kpiWinLoss">胜 0 / 负 0</small></article>
+          <article class="metric-card"><div class="metric-head"><span>可用资金</span><i class="blue">◫</i></div><strong id="kpiCash">¥0.00</strong><small id="kpiCashRatio">现金占比 100%</small></article>
+          <article class="metric-card"><div class="metric-head"><span>当前持仓</span><i class="purple">▥</i></div><strong id="kpiPositions">0</strong><small id="kpiMarketValue">持仓市值 ¥0.00</small></article>
+          <article class="metric-card"><div class="metric-head"><span>待触发订单</span><i class="orange">⌛</i></div><strong id="kpiPending">0</strong><small>条件满足后模拟成交</small></article>
+        </div>
+
+        <div class="dashboard-grid main-charts">
+          <article class="panel equity-panel">
+            <div class="panel-head"><div><h2>模拟净值曲线</h2><p>资金、持仓与已实现盈亏的合计变化</p></div><div class="legend"><span><i class="purple-dot"></i>账户净值</span><span><i class="dash-dot"></i>初始资金</span></div></div>
+            <div class="chart-wrap"><canvas id="equityChart"></canvas><div class="chart-empty" id="equityEmpty">产生模拟成交后，将在这里形成净值曲线</div></div>
+          </article>
+          <article class="panel allocation-panel">
+            <div class="panel-head"><div><h2>资产分布</h2><p>现金与当前持仓</p></div></div>
+            <div class="donut-wrap"><div class="donut" id="allocationDonut"><div><small>总资产</small><strong id="donutEquity">¥0</strong></div></div></div>
+            <div class="allocation-list" id="allocationList"></div>
+          </article>
+        </div>
+
+        <div class="dashboard-grid insight-row">
+          <article class="panel radar-summary">
+            <div class="panel-head"><div><h2>全主板日K雷达</h2><p id="scanTimeText">尚未扫描</p></div><button class="text-button" data-goto="radar">查看全部 <svg><use href="#i-arrow"/></svg></button></div>
+            <div class="radar-stat-grid"><div><small>完整股票池</small><strong id="radarUniverse">0</strong></div><div><small>成功读取日线</small><strong id="radarAnalyzed">0</strong></div><div><small>合格机会</small><strong id="radarConfirmed">0</strong></div><div><small>数据失败</small><strong id="radarErrors">0</strong></div></div>
+            <div class="top-signal-preview" id="topSignalPreview"></div>
+          </article>
+          <article class="panel risk-panel">
+            <div class="panel-head"><div><h2>风控状态</h2><p>模拟撮合与A500慢速状态约束</p></div><span class="safe-badge regime-normal" id="riskStateBadge"><svg><use href="#i-shield"/></svg><b>正常</b></span></div>
+            <div class="risk-meter"><div class="risk-ring" id="riskRing"><span id="riskUsage">0%</span></div><div><strong>仓位使用率</strong><p>系统按单笔风险和单票仓位上限取更小值。</p></div></div>
+            <ul class="risk-list"><li><span>A500市场状态</span><strong id="riskMarketState">读取中</strong></li><li><span>当前开仓规则</span><strong id="riskMarketPolicy">等待状态</strong></li><li><span>单笔风险</span><strong id="riskPerTrade">1.00%</strong></li><li><span>单票上限</span><strong id="riskMaxPosition">15.00%</strong></li><li><span>最大持仓</span><strong id="riskMaxCount">8只</strong></li><li><span>真实券商权限</span><strong class="green">未连接</strong></li></ul>
+          </article>
+        </div>
+
+        <article class="panel table-panel">
+          <div class="panel-head"><div><h2>当前模拟持仓</h2><p>最新价格、浮动盈亏与自动退出计划</p></div><button class="text-button" data-goto="paper">管理持仓 <svg><use href="#i-arrow"/></svg></button></div>
+          <div class="table-scroll"><table><thead><tr><th>股票</th><th>数量</th><th>成本价</th><th>最新价</th><th>市值</th><th>浮动盈亏</th><th>保护价</th><th>第一 / 第二盈利目标</th><th>策略</th></tr></thead><tbody id="overviewPositions"></tbody></table></div>
+        </article>
+      </section>
+
+      <section class="view" id="view-radar">
+        <div class="section-toolbar">
+          <div><h2>全主板机会雷达</h2><p>日K收盘后扫描，按规则分数、流动性与盈亏比排序</p></div>
+          <div class="toolbar-actions"><button class="button secondary" id="syncSignalsBtn">同步为模拟挂单</button><button class="button primary" id="radarScanBtn"><svg><use href="#i-play"/></svg>重新扫描</button></div>
+        </div>
+        <div class="scan-metrics" id="scanMetricCards"></div>
+        <article class="panel signal-panel">
+          <div class="panel-head"><div><h2>最佳进场机会</h2><p>只展示具备完整入场、止损和止盈计划的候选</p></div><span class="filter-pill">只做多 · 排除涨跌停</span></div>
+          <div class="signal-grid" id="signalGrid"></div>
+        </article>
+        <article class="panel analyze-panel">
+          <div class="panel-head"><div><h2>单股即时分析</h2><p>临时分析任意A股，不改变自选池和自动交易</p></div></div>
+          <form class="analyze-form" id="analyzeForm"><div class="input-with-icon"><svg><use href="#i-search"/></svg><input id="analyzeSymbol" maxlength="6" placeholder="输入6位股票代码，例如 600519" required></div><select id="analyzeTimeframe"><option value="1d">日K</option><option value="60m">60分钟</option><option value="15m">15分钟</option></select><button class="button primary" type="submit">开始分析</button></form>
+          <div class="analysis-result" id="analysisResult"><div class="empty-state"><span>⌁</span><strong>等待输入股票代码</strong><p>分析结果会给出市场状态、评分、阻断条件和完整交易计划。</p></div></div>
+        </article>
+      </section>
+
+      <section class="view" id="view-paper">
+        <div class="paper-warning"><div class="warning-icon">P</div><div><strong>这是完全隔离的模拟账户</strong><p>买入、卖出、撤单、止损和止盈只会写入本机SQLite，不会发送任何真实委托。</p></div><span>初始资金 <b id="paperInitialCash">¥1,000,000</b></span></div>
+        <div class="dashboard-grid paper-layout">
+          <article class="panel order-ticket">
+            <div class="panel-head"><div><h2>手动模拟委托</h2><p>普通限价单与价格条件单分开处理；只在连续竞价时段撮合</p></div><span class="paper-label" id="orderModeBadge">普通限价</span></div>
+            <form id="orderForm" class="ticket-form">
+              <div class="side-tabs"><label><input type="radio" name="side" value="BUY" checked><span>买入</span></label><label><input type="radio" name="side" value="SELL"><span>卖出</span></label></div>
+              <label>委托方式<select id="orderType"><option value="LIMIT">普通限价单</option><option value="CONDITION_UP">价格条件单：涨到或高于</option><option value="CONDITION_DOWN">价格条件单：跌到或低于</option></select><small class="field-help" id="orderTypeHint">买入限价高于或等于现价时，可在交易时段立即成交。</small></label>
+              <label>股票代码<div class="quote-input"><input id="orderSymbol" maxlength="6" placeholder="600519" required><button type="button" id="quoteBtn">获取实时价</button></div></label>
+              <div class="form-row"><label><span id="orderPriceLabel">限价</span><input id="orderPrice" type="number" min="0.01" step="0.01" placeholder="0.00" required></label><label>数量（股）<input id="orderQuantity" type="number" min="100" step="100" value="100" required></label></div>
+              <div class="form-row"><label>保护价<input id="orderStop" type="number" min="0" step="0.001" placeholder="可选"></label><label>第一盈利目标<input id="orderTarget1" type="number" min="0" step="0.001" placeholder="可选"></label></div>
+              <label>第二盈利目标<input id="orderTarget2" type="number" min="0" step="0.001" placeholder="可选"></label>
+              <div class="ticket-estimate"><span>预估金额</span><strong id="orderEstimate">¥0.00</strong><small>未成交不扣款；成交时计入滑点与佣金</small></div>
+              <button class="button trade-buy" id="submitOrderBtn" type="submit">提交买入挂单</button>
+            </form>
+          </article>
+          <article class="panel account-detail">
+            <div class="panel-head"><div><h2>账户资金</h2><p>模拟资金实时核算</p></div></div>
+            <div class="account-hero"><small>账户总资产</small><strong id="paperEquity">¥0.00</strong><span id="paperReturn">+0.00%</span></div>
+            <div class="account-breakdown"><div><small>可用现金</small><strong id="paperCash">¥0.00</strong></div><div><small>持仓市值</small><strong id="paperMarketValue">¥0.00</strong></div><div><small>已实现盈亏</small><strong id="paperRealized">¥0.00</strong></div><div><small>浮动盈亏</small><strong id="paperUnrealized">¥0.00</strong></div></div>
+            <div class="auto-card"><div><span class="automation-orb"><svg><use href="#i-radar"/></svg></span><div><strong>规则自动模拟交易</strong><p>日线收盘后选股并创建条件单；交易时段每30秒检查价格，自动买入、止盈或止损</p></div></div><button class="button secondary" id="paperAutoBtn">启用自动交易</button></div>
+          </article>
+        </div>
+        <article class="panel table-panel"><div class="panel-head"><div><h2>持仓管理</h2><p>持仓数量与T+1可卖数量分开显示</p></div></div><div class="table-scroll"><table><thead><tr><th>股票</th><th>持仓 / 可卖</th><th>成本</th><th>最新</th><th>市值</th><th>盈亏</th><th>保护价</th><th>第一目标</th><th>第二目标</th><th>操作</th></tr></thead><tbody id="paperPositions"></tbody></table></div></article>
+        <article class="panel table-panel"><div class="panel-head"><div><h2>待成交委托</h2><p>普通限价单满足买卖限价即可成交；价格条件单需达到指定方向。连续竞价时段每30秒检查</p></div></div><div class="table-scroll"><table><thead><tr><th>编号</th><th>股票</th><th>方向</th><th>来源</th><th>数量</th><th>委托规则</th><th>保护价</th><th>第一 / 第二目标</th><th>评分</th><th>创建时间</th><th>操作</th></tr></thead><tbody id="pendingOrders"></tbody></table></div></article>
+      </section>
+
+      <section class="view" id="view-orders">
+        <div class="section-toolbar"><div><h2>订单与成交记录</h2><p>所有记录均来自本地模拟撮合</p></div><div class="segmented"><button class="active" data-order-tab="trades">成交明细</button><button data-order-tab="orders">全部委托</button><button data-order-tab="events">系统日志</button></div></div>
+        <article class="panel table-panel order-tab active" id="tab-trades"><div class="table-scroll"><table><thead><tr><th>成交时间</th><th>股票</th><th>方向</th><th>价格</th><th>数量</th><th>成交额</th><th>佣金</th><th>印花税</th><th>实现盈亏</th><th>原因</th></tr></thead><tbody id="tradeHistory"></tbody></table></div></article>
+        <article class="panel table-panel order-tab" id="tab-orders"><div class="table-scroll"><table><thead><tr><th>编号</th><th>创建时间</th><th>股票</th><th>方向</th><th>类型</th><th>数量</th><th>委托/触发价</th><th>状态</th><th>来源</th><th>说明</th></tr></thead><tbody id="orderHistory"></tbody></table></div></article>
+        <article class="panel event-list order-tab" id="tab-events"><div id="eventHistory"></div></article>
+      </section>
+
+      <section class="view" id="view-analytics">
+        <div class="section-toolbar"><div><h2>模拟绩效分析</h2><p>只基于模拟成交，不代表未来实盘表现</p></div><span class="filter-pill">全周期</span></div>
+        <div class="analytics-cards"><article><small>已平仓交易</small><strong id="analyticsTrades">0</strong></article><article><small>平均盈利</small><strong id="analyticsAvgWin">¥0</strong></article><article><small>平均亏损</small><strong id="analyticsAvgLoss">¥0</strong></article><article><small>赚亏金额比</small><strong id="analyticsPF">—</strong></article><article><small>历史最大下跌</small><strong id="analyticsDD">0%</strong></article></div>
+        <div class="dashboard-grid analytics-grid"><article class="panel"><div class="panel-head"><div><h2>账户走势与历史下跌</h2><p>模拟账户历史记录</p></div></div><div class="chart-wrap tall"><canvas id="analyticsEquityChart"></canvas></div></article><article class="panel"><div class="panel-head"><div><h2>每笔已实现盈亏</h2><p>每次卖出后的净盈亏</p></div></div><div class="chart-wrap tall"><canvas id="tradePnlChart"></canvas></div></article></div>
+      </section>
+
+      <section class="view" id="view-settings">
+        <div class="section-toolbar"><div><h2>策略与模拟交易设置</h2><p>严格组合切换时会先撤旧挂单，再于下一可交易日清理旧策略自动仓；手动仓不受影响</p></div></div>
+        <article class="panel strategy-selector">
+          <div class="panel-head strategy-control-head"><div><h2>选择运行策略</h2><p>总策略按冻结规则自动选择一个子策略或“存在熊市风险”；也可关闭自动后手动运行单独策略</p></div><div class="strategy-head-actions"><span class="strategy-environment" id="strategyEnvironment">读取A500环境</span><label class="strategy-auto-switch" title="开启后使用严格单策略切换与弱势风险门，自动选择一个子策略或暂停新开仓"><span><b>自动策略</b><small id="strategyAutoText">读取中</small></span><input id="strategyAutoToggle" type="checkbox"><i></i></label></div></div>
+          <div class="recommendation-box" id="strategyRecommendation"><strong>策略推荐读取中</strong><p>等待读取A500已收盘日K。</p></div>
+          <div class="strategy-card-grid" id="strategyCards"></div>
+          <p class="strategy-switch-note" id="strategySwitchNote">严格组合会保持任一时点只有一种自动策略持仓。</p>
+        </article>
+        <div class="settings-layout">
+          <form class="panel settings-form" id="settingsForm">
+            <div class="settings-group"><div><h3>仓位与风险</h3><p>决定自动信号的模拟下单数量</p></div><div class="settings-fields"><label>单笔风险比例<input id="settingRisk" type="number" step="0.1" min="0.1" max="10"><span>%</span></label><label>单票仓位上限<input id="settingPosition" type="number" step="1" min="1" max="100"><span>%</span></label><label>最大同时持仓<input id="settingMaxPositions" type="number" step="1" min="1" max="100"><span>只</span></label></div></div>
+            <div class="settings-group compact"><div><h3>严格换仓保护</h3><p>开启：旧自动仓清完后新策略才买，保持401.45%偏稳定版本的回测口径。关闭：旧仓挂卖，新策略只使用扣除现有持仓和待买单后的动态剩余额度。</p></div><label class="switch"><input id="settingStrictSwitch" type="checkbox"><i></i></label></div>
+            <div class="settings-group"><div><h3>模拟成交费用</h3><p>佣金、印花税与滑点都会计入盈亏</p></div><div class="settings-fields"><label>佣金率<input id="settingCommission" type="number" step="0.001" min="0"><span>%</span></label><label>最低佣金<input id="settingMinCommission" type="number" step="1" min="0"><span>元</span></label><label>卖出印花税<input id="settingStamp" type="number" step="0.001" min="0"><span>%</span></label><label>模拟滑点<input id="settingSlippage" type="number" step="0.5" min="0"><span>bp</span></label></div></div>
+              <div class="settings-group"><div><h3>盈利目标与保护价</h3><p>总策略中的趋势回调固定在盈利达到初始风险的1.12倍后，把保护价抬到成本附近；初始保护距离约为近14日平均波动的3倍。下面的通用倍数仍用于其他未单独冻结的策略，修改后会显示为自定义策略</p></div><div class="settings-fields"><label>第一目标卖出比例<input id="settingTp1Exit" type="number" step="5" min="0" max="95"><span>%</span></label><label>其他策略盈利达到几倍风险后保本<input id="settingBreakevenR" type="number" step="0.1" min="0.1" max="10"><span>倍</span></label><label>最大亏损百分比<input id="settingHardStopLoss" type="number" step="1" min="0" max="99"><span>%</span></label><label>按近14日平均波动设置保护距离<input id="settingHardStopAtr" type="number" step="0.5" min="0" max="20"><span>倍</span></label></div></div>
+            <div class="settings-group compact"><div><h3>A股T+1限制</h3><p>开启后，当日手动买入的仓位不能立即卖出</p></div><label class="switch"><input id="settingT1" type="checkbox"><i></i></label></div>
+            <div class="form-actions"><button class="button primary" type="submit">保存模拟参数</button></div>
+          </form>
+          <aside class="panel danger-zone"><span class="danger-icon">!</span><h3>重置模拟账户</h3><p>删除所有模拟持仓、订单、成交和净值历史，并恢复指定初始资金。不会删除策略报告。</p><label>新的初始资金<input id="resetCash" type="number" min="10000" step="10000" value="1000000"></label><button class="button danger" id="resetAccountBtn">重置全部模拟数据</button></aside>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="toast-stack" id="toastStack"></div>
+  <div class="modal-backdrop" id="confirmModal"><div class="modal"><div class="modal-icon">!</div><h3>确认重置模拟账户？</h3><p>持仓、挂单、成交和净值记录都会被清空。这只是模拟数据，但也别手滑得太理直气壮。</p><div><button class="button secondary" data-modal-close>取消</button><button class="button danger" id="confirmResetBtn">确认重置</button></div></div></div>
+  <script src="/app.js"></script>
+</body>
+</html>
