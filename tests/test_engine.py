@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import pytest
 from unittest.mock import patch
@@ -18,7 +18,16 @@ from pa_rule_engine.models import Bar
 from pa_rule_engine.paper_broker import PaperBroker
 from pa_rule_engine.config import PaperTradingSettings
 from pa_rule_engine.service import AnalysisService
-from pa_rule_engine.universe import EastMoneyUniverseProvider, EquitySnapshot, is_main_board_symbol
+from pa_rule_engine.universe import (
+    EastMoneyUniverseProvider,
+    EquitySnapshot,
+    is_chinext_symbol,
+    is_main_board_symbol,
+    is_star_market_symbol,
+    is_symbol_allowed,
+    minimum_buy_quantity,
+    price_limit_filter_pct,
+)
 from pa_rule_engine.rules import _trend_plan
 
 
@@ -192,6 +201,32 @@ def test_market_scan_nested_config_and_main_board_prefixes():
     assert is_main_board_symbol("002436")
     assert not is_main_board_symbol("300750")
     assert not is_main_board_symbol("688981")
+    assert is_chinext_symbol("300750")
+    assert is_chinext_symbol("301308")
+    assert is_star_market_symbol("688981")
+    assert not is_symbol_allowed(
+        "300750", chinext_enabled=False, star_market_enabled=False
+    )
+    assert is_symbol_allowed(
+        "300750", chinext_enabled=True, star_market_enabled=False
+    )
+    assert not is_symbol_allowed(
+        "688981", chinext_enabled=True, star_market_enabled=False
+    )
+    assert price_limit_filter_pct("600000") == 9.7
+    assert price_limit_filter_pct("300750") == 19.5
+    assert price_limit_filter_pct("300750", date(2020, 8, 21)) == 9.7
+    assert price_limit_filter_pct("300750", date(2020, 8, 24)) == 19.5
+    assert price_limit_filter_pct("688981") == 19.5
+    assert minimum_buy_quantity("688981") == 200
+    assert minimum_buy_quantity("300750") == 100
+
+
+def test_paper_defaults_use_500k_and_board_permissions_are_closed():
+    settings = PaperTradingSettings()
+    assert settings.initial_cash == 500_000
+    assert settings.chinext_enabled is False
+    assert settings.star_market_enabled is False
 
 
 def test_universe_provider_uses_fresh_cache_and_applies_filters(tmp_path):
@@ -463,6 +498,134 @@ def test_paper_broker_manual_buy_and_sell_preserve_cash_math(tmp_path):
     assert sold["account"]["realized_pnl"] == 100
     assert sold["positions"] == []
     assert sold["performance"]["wins"] == 1
+
+
+def test_paper_broker_reset_persists_explicit_initial_cash(tmp_path):
+    broker = PaperBroker(
+        PaperTradingSettings(
+            initial_cash=1_000_000,
+            database_path=str(tmp_path / "paper-reset.db"),
+        )
+    )
+    broker.submit_manual_order(
+        symbol="600000",
+        name="浦发银行",
+        side="BUY",
+        quantity=100,
+        price=10,
+    )
+
+    broker.reset(500_000)
+
+    dashboard = broker.dashboard_state()
+    assert dashboard["account"]["initial_cash"] == 500_000
+    assert dashboard["account"]["cash"] == 500_000
+    assert dashboard["account"]["equity"] == 500_000
+    assert dashboard["orders"] == []
+    assert dashboard["positions"] == []
+
+
+def test_board_permissions_block_all_buys_but_never_existing_position_sells(tmp_path):
+    broker = PaperBroker(
+        PaperTradingSettings(
+            initial_cash=500_000,
+            database_path=str(tmp_path / "board-permissions.db"),
+            commission_rate=0,
+            min_commission=0,
+            stamp_duty_rate=0,
+            slippage_bps=0,
+            enforce_t1=False,
+        )
+    )
+    with pytest.raises(Exception, match="创业板交易权限未开启"):
+        broker.submit_manual_order(
+            symbol="300750", name="宁德时代", side="BUY", quantity=100, price=100
+        )
+    with pytest.raises(Exception, match="科创板交易权限未开启"):
+        broker.submit_manual_order(
+            symbol="688981", name="中芯国际", side="BUY", quantity=100, price=50
+        )
+    enabled = broker.update_settings(
+        {"chinext_enabled": True, "star_market_enabled": True}
+    )
+    assert enabled["chinext_enabled"] is True
+    assert enabled["star_market_enabled"] is True
+    with pytest.raises(Exception, match="至少需要200股"):
+        broker.submit_manual_order(
+            symbol="688981", name="中芯国际", side="BUY", quantity=100, price=50
+        )
+    order = broker.submit_manual_order(
+        symbol="300750", name="宁德时代", side="BUY", quantity=100, price=100
+    )
+    assert order["status"] == "PENDING"
+    broker.process_realtime_quote(
+        "300750", 100, quoted_at=datetime(2026, 1, 5, 10, 0)
+    )
+    broker.update_settings({"chinext_enabled": False})
+    sell = broker.submit_manual_order(
+        symbol="300750", name="宁德时代", side="SELL", quantity=100, price=99
+    )
+    assert sell["status"] == "PENDING"
+
+
+def test_disabling_board_permission_cancels_only_pending_buys(tmp_path):
+    broker = PaperBroker(
+        PaperTradingSettings(
+            initial_cash=500_000,
+            database_path=str(tmp_path / "disable-board-permission.db"),
+            chinext_enabled=True,
+            star_market_enabled=True,
+        )
+    )
+    chinext = broker.submit_manual_order(
+        symbol="300750", name="宁德时代", side="BUY", quantity=100, price=100
+    )
+    star = broker.submit_manual_order(
+        symbol="688981", name="中芯国际", side="BUY", quantity=200, price=50
+    )
+    broker.update_settings({"chinext_enabled": False})
+    orders = {item["id"]: item for item in broker.dashboard_state()["orders"]}
+    assert orders[chinext["id"]]["status"] == "CANCELLED"
+    assert orders[star["id"]]["status"] == "PENDING"
+
+
+def test_star_market_order_sizes_follow_200_share_minimum(tmp_path):
+    broker = PaperBroker(
+        PaperTradingSettings(
+            initial_cash=500_000,
+            database_path=str(tmp_path / "star-order-size.db"),
+            commission_rate=0,
+            min_commission=0,
+            stamp_duty_rate=0,
+            slippage_bps=0,
+            enforce_t1=False,
+            star_market_enabled=True,
+        )
+    )
+    buy = broker.submit_manual_order(
+        symbol="688981", name="中芯国际", side="BUY", quantity=251, price=50
+    )
+    broker.process_realtime_quote(
+        "688981", 50, quoted_at=datetime(2026, 1, 5, 10, 0)
+    )
+    assert buy["status"] == "PENDING"
+    rejected = broker.submit_manual_order(
+        symbol="688981", name="中芯国际", side="SELL", quantity=51, price=49
+    )
+    broker.process_realtime_quote(
+        "688981", 49, quoted_at=datetime(2026, 1, 6, 10, 0)
+    )
+    state = broker.dashboard_state()
+    rejected = next(item for item in state["orders"] if item["id"] == rejected["id"])
+    assert rejected["status"] == "REJECTED"
+    assert "单笔卖出至少200股" in rejected["message"]
+    sell = broker.submit_manual_order(
+        symbol="688981", name="中芯国际", side="SELL", quantity=251, price=49
+    )
+    broker.process_realtime_quote(
+        "688981", 49, quoted_at=datetime(2026, 1, 6, 10, 1)
+    )
+    assert sell["status"] == "PENDING"
 
 
 def test_pending_buys_reserve_dynamic_remaining_cash(tmp_path):

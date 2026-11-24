@@ -2,6 +2,29 @@
 
 这是一个只在本机运行的 A 股规则扫描与模拟交易平台。当前生产版本只保留“自动总策略（严格单策略切换 + 弱势门）”及它的五个子策略，不连接真实券商，也不会发送实盘委托。
 
+## 从 GitHub 安装
+
+需要 Python 3.11 或更新版本。在终端运行：
+
+```powershell
+git clone https://github.com/Keeper0824/PA_Rule_Engine.git
+cd PA_Rule_Engine
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e .
+.\.venv\Scripts\python.exe run.py dashboard
+```
+
+打开终端输出的本地地址即可使用。仓库不包含本机模拟账户数据库、行情缓存或临时文件；首次运行会创建所需的运行数据。下文的 Conda 路径及批处理脚本用于原开发机器，其他机器可使用上述虚拟环境命令启动。
+
+运行回归测试需要额外安装 `pytest` 和 `numpy`；前端检查需要 Node.js：
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install pytest numpy
+.\.venv\Scripts\python.exe -m pytest -p no:cacheprovider --basetemp=tmp/pytest-check
+node --check web/app.js
+node tests/test_scan_banner.cjs
+```
+
 ## 当前保留的策略
 
 自动总策略会根据 A500、市场宽度、大小盘强弱和新高集中程度，在以下状态中选择一个运行：
@@ -80,3 +103,7 @@ cd .\PA_Rule_Engine
 ## 安全边界
 
 平台没有真实券商接口、账户密钥或实盘委托通道。所有“买入”“卖出”“成交”都只写入本地 SQLite 模拟账户。扫描、历史结果和界面提示不构成投资建议。
+
+## 许可证
+
+当前项目采用 [GNU GPL v3.0](LICENSE)。[LICENSE-APACHE](LICENSE-APACHE) 保留本地项目原有的 Apache-2.0 许可文本，作为既有代码的许可记录。

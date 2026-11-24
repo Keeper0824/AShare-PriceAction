@@ -7,8 +7,9 @@ import pytest
 
 import pa_rule_engine.realtime as realtime_module
 from pa_rule_engine.config import PaperTradingSettings
+from pa_rule_engine.dashboard import _has_fresh_session_quote
 from pa_rule_engine.paper_broker import PaperBroker, PaperTradingError
-from pa_rule_engine.realtime import EastMoneyRealtimeProvider
+from pa_rule_engine.realtime import EastMoneyRealtimeProvider, RealtimeQuote
 
 
 class _Response:
@@ -97,6 +98,121 @@ def test_mark_to_market_refreshes_account_without_creating_trade(tmp_path):
     assert after["account"]["market_value"] == 110_000
     assert len(after["trades"]) == trade_count
     assert len(after["equity_curve"]) == curve_count
+
+
+def test_intraday_equity_sampler_only_advances_during_market_hours(tmp_path):
+    broker = PaperBroker(
+        PaperTradingSettings(
+            initial_cash=200_000,
+            database_path=str(tmp_path / "intraday-equity.db"),
+        )
+    )
+
+    assert not broker.record_intraday_equity(datetime(2026, 8, 14, 9, 29, 59))
+    assert broker.record_intraday_equity(datetime(2026, 8, 14, 9, 30, 0))
+    assert not broker.record_intraday_equity(datetime(2026, 8, 14, 9, 30, 30))
+    assert broker.record_intraday_equity(datetime(2026, 8, 14, 9, 31, 0))
+    assert not broker.record_intraday_equity(datetime(2026, 8, 14, 11, 31, 0))
+    assert broker.record_intraday_equity(datetime(2026, 8, 14, 13, 0, 0))
+    assert not broker.record_intraday_equity(datetime(2026, 8, 14, 15, 1, 0))
+
+    sampled = [
+        point["recorded_at"]
+        for point in broker.dashboard_state()["equity_curve"]
+        if point["recorded_at"].startswith("2026-08-14T")
+    ]
+    assert sampled[-3:] == [
+        "2026-08-14T09:30:00",
+        "2026-08-14T09:31:00",
+        "2026-08-14T13:00:00",
+    ]
+
+
+def test_equity_curve_returns_newest_rows_and_collapses_same_second(tmp_path):
+    broker = PaperBroker(
+        PaperTradingSettings(
+            initial_cash=200_000,
+            database_path=str(tmp_path / "newest-equity.db"),
+        )
+    )
+    with broker._lock, broker._connect() as conn:  # noqa: SLF001
+        conn.execute("DELETE FROM equity_snapshots")
+        for index in range(1005):
+            recorded_at = f"2026-08-14T09:{30 + index // 60:02d}:{index % 60:02d}"
+            conn.execute(
+                "INSERT INTO equity_snapshots(recorded_at,cash,market_value,equity,realized_pnl,unrealized_pnl) "
+                "VALUES(?,?,?,?,?,?)",
+                (recorded_at, 200_000, 0, 200_000 + index, 0, index),
+            )
+        conn.execute(
+            "INSERT INTO equity_snapshots(recorded_at,cash,market_value,equity,realized_pnl,unrealized_pnl) "
+            "VALUES(?,?,?,?,?,?)",
+            (recorded_at, 200_000, 0, 999_999, 0, 799_999),
+        )
+
+    curve = broker.dashboard_state()["equity_curve"]
+
+    assert curve[-1]["equity"] == 999_999
+    assert curve[-1]["recorded_at"] == recorded_at
+    assert sum(point["recorded_at"] == recorded_at for point in curve) == 1
+
+
+def test_equity_curve_hides_off_session_points_and_keeps_last_point_per_minute(tmp_path):
+    broker = PaperBroker(
+        PaperTradingSettings(
+            initial_cash=200_000,
+            database_path=str(tmp_path / "session-only-equity.db"),
+        )
+    )
+    with broker._lock, broker._connect() as conn:  # noqa: SLF001
+        conn.execute("DELETE FROM equity_snapshots")
+        for timestamp, equity in (
+            ("2026-08-14T09:25:00", 199_000),
+            ("2026-08-14T09:30:05", 200_100),
+            ("2026-08-14T09:30:55", 200_200),
+            ("2026-08-14T11:45:00", 188_000),
+            ("2026-08-14T13:00:01", 200_300),
+            ("2026-08-14T15:10:00", 177_000),
+        ):
+            conn.execute(
+                "INSERT INTO equity_snapshots(recorded_at,cash,market_value,equity,realized_pnl,unrealized_pnl) "
+                "VALUES(?,?,?,?,?,?)",
+                (timestamp, 200_000, 0, equity, 0, equity - 200_000),
+            )
+
+    curve = broker.dashboard_state()["equity_curve"]
+
+    assert [(point["recorded_at"], point["equity"]) for point in curve] == [
+        ("2026-08-14T09:30:55", 200_200),
+        ("2026-08-14T13:00:01", 200_300),
+    ]
+
+
+def test_fresh_quote_proves_real_trading_day_before_curve_sampling():
+    def quote(last_trade_time: str) -> RealtimeQuote:
+        return RealtimeQuote(
+            symbol="600000",
+            name="浦发银行",
+            price=10.0,
+            pct_change=0.0,
+            open=10.0,
+            high=10.0,
+            low=10.0,
+            previous_close=10.0,
+            volume=1,
+            amount=10.0,
+            last_trade_time=last_trade_time,
+            received_at="2026-08-20T10:00:01",
+        )
+
+    now = datetime(2026, 8, 20, 10, 0, 0)
+    assert _has_fresh_session_quote({"600000": quote("2026-08-20T09:59:58")}, now)
+    assert not _has_fresh_session_quote(
+        {"600000": quote("2026-08-19T15:00:00")}, now
+    )
+    assert not _has_fresh_session_quote(
+        {"600000": quote("2026-08-20T09:20:00")}, now
+    )
 
 
 def test_realtime_quote_triggers_pending_buy_and_later_profit_exit(tmp_path):
@@ -275,7 +391,13 @@ def test_explicit_condition_order_does_not_use_limit_semantics(tmp_path):
     ) == ["600000 盘中手动挂单买入已触发"]
 
 
-def test_manual_sell_is_rejected_at_submission_when_t1_has_no_sellable_shares(tmp_path):
+def test_manual_sell_is_rejected_at_submission_when_t1_has_no_sellable_shares(
+    tmp_path, monkeypatch
+):
+    # Keep the T+1 unit test deterministic when the suite is run on a weekend.
+    monkeypatch.setattr(
+        "pa_rule_engine.paper_broker.order_matching_session_open", lambda _value: True
+    )
     broker = PaperBroker(
         PaperTradingSettings(
             initial_cash=100_000,

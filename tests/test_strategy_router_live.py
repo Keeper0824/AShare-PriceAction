@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from datetime import datetime, timedelta
 
@@ -386,6 +387,113 @@ def test_component_portfolio_strategies_can_be_selected_manually(tmp_path):
         assert app.analysis_service.engine.settings.strategies == (TREND,)
 
 
+def test_automatic_trend_uses_quarter_size_for_new_boards_only_when_breadth_allows(
+    tmp_path, monkeypatch
+):
+    base = AppConfig(
+        rules=replace(RuleSettings(), strategies=(TREND,)),
+        paper_trading=replace(
+            _paper(tmp_path), chinext_enabled=True, star_market_enabled=True
+        ),
+    )
+    app = DashboardApplication(base, project_root=tmp_path)
+    app.active_strategy = STRICT_SINGLE_CASH_GATE
+    app._portfolio_route = {"route": TREND, "reason": "test"}
+    app._portfolio_cross = CrossSectionMetrics(
+        available=True,
+        sample_size=1000,
+        breadth_above_ma20=0.48,
+        main_sample_size=800,
+        main_breadth_above_ma20=0.45,
+    )
+
+    def opportunity(symbol):
+        return {
+            "analysis": {
+                "symbol": symbol,
+                "primary": {"strategy": TREND, "score": 100},
+            }
+        }
+
+    routed = app._regime_adjusted_opportunities(
+        [opportunity("600000"), opportunity("300001"), opportunity("688001")]
+    )
+
+    assert [item["analysis"]["symbol"] for item in routed] == [
+        "600000",
+        "300001",
+        "688001",
+    ]
+    assert [item["_position_scale"] for item in routed] == [1.0, 0.25, 0.25]
+
+    app._portfolio_cross = replace(
+        app._portfolio_cross, breadth_above_ma20=0.40
+    )
+    blocked = app._regime_adjusted_opportunities(
+        [opportunity("600000"), opportunity("300001")]
+    )
+    assert [item["analysis"]["symbol"] for item in blocked] == ["600000"]
+
+
+def test_automatic_trend_ma20_gate_blocks_scan_import_and_existing_orders(tmp_path):
+    base = AppConfig(
+        rules=replace(RuleSettings(), strategies=(TREND,)),
+        market_regime=MarketRegimeSettings(
+            enabled=True,
+            entry_ma_filter_enabled=True,
+        ),
+        paper_trading=_paper(tmp_path),
+    )
+    app = DashboardApplication(base, project_root=tmp_path)
+    app.active_strategy = STRICT_SINGLE_CASH_GATE
+    app.execution_strategy = TREND
+    app._portfolio_route = {"route": TREND, "reason": "震荡默认：趋势回调"}
+
+    old_order = app.broker.submit_signal(_opportunity(TREND))
+    assert old_order is not None
+    blocked_state = {
+        "state": "normal",
+        "available": True,
+        "entry_ma_blocked": True,
+        "refreshed_at": "2026-01-01T16:00:00",
+    }
+    app._regime_state = blocked_state
+
+    gate = app._sync_automatic_trend_entry_gate(blocked_state)
+
+    assert gate["blocked"] is True
+    assert gate["cancelled_orders"] == 1
+    assert app._regime_adjusted_opportunities([_opportunity(TREND)]) == []
+    assert app.broker.submit_signal(_opportunity(TREND)) is None
+    cancelled = next(
+        item
+        for item in app.broker.dashboard_state()["orders"]
+        if int(item["id"]) == int(old_order["id"])
+    )
+    assert cancelled["status"] == "CANCELLED"
+    assert "MA20" in cancelled["message"]
+
+    # The automatic trend gate must not swallow an explicit manual instruction.
+    manual = app.broker.submit_manual_order(
+        symbol="600001",
+        name="手动测试",
+        side="BUY",
+        quantity=100,
+        price=10.0,
+    )
+    assert manual["source"] == "MANUAL"
+    assert manual["status"] == "PENDING"
+
+    allowed_state = {
+        **blocked_state,
+        "entry_ma_blocked": False,
+        "refreshed_at": "2026-01-02T16:00:00",
+    }
+    released = app._sync_automatic_trend_entry_gate(allowed_state)
+    assert released["blocked"] is False
+    assert app.broker.submit_signal(_opportunity(TREND)) is not None
+
+
 def test_strategy_recalculation_checkpoints_are_preopen_and_postclose():
     monday = datetime(2026, 8, 10)
     assert _scheduled_strategy_checkpoint(monday.replace(hour=9, minute=9)) is None
@@ -394,3 +502,82 @@ def test_strategy_recalculation_checkpoints_are_preopen_and_postclose():
     assert _scheduled_strategy_checkpoint(monday.replace(hour=15, minute=9)) is None
     assert _scheduled_strategy_checkpoint(monday.replace(hour=15, minute=10)) == "postclose"
     assert _scheduled_strategy_checkpoint(datetime(2026, 8, 9, 15, 30)) is None
+
+
+def test_board_permission_change_persists_and_starts_pool_rescan(
+    tmp_path, monkeypatch
+):
+    base = AppConfig(
+        rules=replace(RuleSettings(), strategies=(TREND,)),
+        paper_trading=_paper(tmp_path),
+    )
+    app = DashboardApplication(base, project_root=tmp_path)
+    calls = []
+
+    def fake_start_scan(**kwargs):
+        calls.append(kwargs)
+        return True
+
+    monkeypatch.setattr(app, "start_scan", fake_start_scan)
+    result = app.update_settings({"chinext_enabled": True})
+
+    assert result["chinext_enabled"] is True
+    assert result["board_permissions_changed"] == ["chinext_enabled"]
+    assert result["scan_started"] is True
+    assert result["scan_queued"] is False
+    assert app.broker.get_settings()["chinext_enabled"] is True
+    assert calls == [
+        {
+            "import_signals": False,
+            "force_recalculate": True,
+            "trigger": "board_permission_changed",
+        }
+    ]
+    assert app._last_scan_permissions_match() is False
+
+    snapshot = app._board_permission_snapshot(app.broker.get_settings())
+    app.broker.set_metadata(
+        "last_scan_board_permissions", json.dumps(snapshot, sort_keys=True)
+    )
+    assert app._last_scan_permissions_match() is True
+
+
+def test_non_board_switch_persists_without_rescanning_pool(tmp_path, monkeypatch):
+    base = AppConfig(
+        rules=replace(RuleSettings(), strategies=(TREND,)),
+        paper_trading=_paper(tmp_path),
+    )
+    app = DashboardApplication(base, project_root=tmp_path)
+    calls = []
+    monkeypatch.setattr(app, "start_scan", lambda **kwargs: calls.append(kwargs))
+
+    result = app.update_settings(
+        {"strict_switch_protection": False, "enforce_t1": True}
+    )
+
+    assert result["strict_switch_protection"] is False
+    assert result["enforce_t1"] is True
+    assert result["board_permissions_changed"] == []
+    assert calls == []
+
+
+def test_board_permission_change_queues_one_rescan_when_scan_is_running(
+    tmp_path, monkeypatch
+):
+    base = AppConfig(
+        rules=replace(RuleSettings(), strategies=(TREND,)),
+        paper_trading=_paper(tmp_path),
+    )
+    app = DashboardApplication(base, project_root=tmp_path)
+    with app._status_lock:
+        app._scan_status["running"] = True
+    calls = []
+    monkeypatch.setattr(app, "start_scan", lambda **kwargs: calls.append(kwargs))
+
+    result = app.update_settings({"star_market_enabled": True})
+
+    assert result["star_market_enabled"] is True
+    assert result["scan_started"] is False
+    assert result["scan_queued"] is True
+    assert app._rescan_after_current is True
+    assert calls == []

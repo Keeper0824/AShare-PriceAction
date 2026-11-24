@@ -10,21 +10,38 @@ from typing import Any
 from .config import AppConfig
 from .data import FetchResult
 from .models import AnalysisResult, StrategyCandidate
+from .price_action_priority import (
+    PRICE_ACTION_PRIORITY_STRATEGIES,
+    PriceActionPriority,
+    price_action_priority,
+)
 from .service import AnalysisService
-from .universe import EastMoneyUniverseProvider, EquitySnapshot
+from .universe import (
+    EastMoneyUniverseProvider,
+    EquitySnapshot,
+    is_main_board_symbol,
+    price_limit_filter_pct,
+)
 
 
 @dataclass(frozen=True)
 class RankedOpportunity:
     snapshot: EquitySnapshot
     result: AnalysisResult
+    price_action: PriceActionPriority | None = None
 
     @property
     def plan(self):
         return self.result.primary.plan
 
     def to_dict(self) -> dict[str, Any]:
-        return {"snapshot": self.snapshot.to_dict(), "analysis": self.result.to_dict()}
+        payload = {"snapshot": self.snapshot.to_dict(), "analysis": self.result.to_dict()}
+        if self.price_action is not None:
+            payload["selection_priority"] = {
+                "kind": "price_action",
+                **self.price_action.to_dict(),
+            }
+        return payload
 
 
 @dataclass(frozen=True)
@@ -90,6 +107,10 @@ class MarketWideScanner:
         top_n: int | None = None,
         workers: int | None = None,
         max_symbols: int | None = None,
+        include_chinext: bool = False,
+        include_star_market: bool = False,
+        main_board_first: bool = False,
+        priority_strategy: str | None = None,
         progress: bool = True,
     ) -> MarketScanResult:
         started = time.monotonic()
@@ -97,8 +118,11 @@ class MarketWideScanner:
         settings = self.config.market_scan
         top = top_n or settings.top_n
         worker_count = workers or settings.workers
-        universe = list(
-            self.universe_provider.fetch_main_board(
+        fetch_equities = getattr(self.universe_provider, "fetch_equities", None)
+        if fetch_equities is not None:
+            universe_source = fetch_equities(
+                include_chinext=include_chinext,
+                include_star_market=include_star_market,
                 exclude_st=settings.exclude_st,
                 exclude_new=settings.exclude_new,
                 # Same-day amount is incomplete when the list is cached near
@@ -106,7 +130,13 @@ class MarketWideScanner:
                 # daily bar below, never against an intraday partial total.
                 min_amount=0.0,
             )
-        )
+        else:  # Compatibility with small test/dummy universe providers.
+            universe_source = self.universe_provider.fetch_main_board(
+                exclude_st=settings.exclude_st,
+                exclude_new=settings.exclude_new,
+                min_amount=0.0,
+            )
+        universe = list(universe_source)
         if max_symbols is not None:
             universe = universe[: max(1, max_symbols)]
         self.last_universe = tuple(universe)
@@ -122,7 +152,7 @@ class MarketWideScanner:
                 else "日K为最高周期，候选将直接进入可执行性复核"
             )
             print(
-                f"主板股票池：{len(universe)} 只（{source_cn}）；第一阶段扫描 {tf}，"
+                f"权限内股票池：{len(universe)} 只（{source_cn}）；第一阶段扫描 {tf}，"
                 f"并发={worker_count}，{confirmation_text}。"
             )
             warning = getattr(self.universe_provider, "last_warning", None)
@@ -219,8 +249,23 @@ class MarketWideScanner:
                 ):
                     confirmed.append(RankedOpportunity(snapshot, result))
 
-        confirmed.sort(key=_rank_key, reverse=True)
-        chosen = tuple(confirmed[:top])
+        confirmed = _rank_confirmed(
+            confirmed,
+            fetched_by_symbol,
+            priority_strategy=priority_strategy,
+        )
+        if main_board_first:
+            main_candidates = [
+                item for item in confirmed if is_main_board_symbol(item.snapshot.symbol)
+            ]
+            extra_candidates = [
+                item for item in confirmed if not is_main_board_symbol(item.snapshot.symbol)
+            ]
+            # Preserve the original main-board Top N and append a separate spare
+            # list. New boards therefore cannot push an old candidate off-screen.
+            chosen = tuple(main_candidates[:top] + extra_candidates[:top])
+        else:
+            chosen = tuple(confirmed[:top])
         duration = time.monotonic() - started
         return MarketScanResult(
             scanned_at=datetime.now(),
@@ -243,6 +288,8 @@ class MarketWideScanner:
         *,
         top_n: int | None = None,
         workers: int | None = None,
+        main_board_first: bool = False,
+        priority_strategy: str | None = None,
     ) -> MarketScanResult:
         """Re-score the just-fetched market after an automatic route change.
 
@@ -297,7 +344,21 @@ class MarketWideScanner:
                 except Exception as exc:  # noqa: BLE001
                     errors.append((symbol, f"切换策略后复核失败：{exc}"))
 
-        confirmed.sort(key=_rank_key, reverse=True)
+        confirmed = _rank_confirmed(
+            confirmed,
+            self.last_fetches,
+            priority_strategy=priority_strategy,
+        )
+        if main_board_first:
+            main_candidates = [
+                item for item in confirmed if is_main_board_symbol(item.snapshot.symbol)
+            ]
+            extra_candidates = [
+                item for item in confirmed if not is_main_board_symbol(item.snapshot.symbol)
+            ]
+            chosen = tuple(main_candidates[:top] + extra_candidates[:top])
+        else:
+            chosen = tuple(confirmed[:top])
         return MarketScanResult(
             scanned_at=datetime.now(),
             timeframe=base_result.timeframe,
@@ -309,7 +370,7 @@ class MarketWideScanner:
             error_count=base_result.error_count + len(errors),
             duration_seconds=base_result.duration_seconds
             + (time.monotonic() - started),
-            opportunities=tuple(confirmed[:top]),
+            opportunities=chosen,
             errors=tuple([*base_result.errors, *errors][:100]),
             liquidity_filtered=max(
                 base_result.liquidity_filtered, liquidity_filtered
@@ -335,7 +396,9 @@ def _is_executable(
         return False
     if long_only and result.primary.plan.direction != "long":
         return False
-    if exclude_price_limits and abs(snapshot.pct_change) >= 9.7:
+    if exclude_price_limits and abs(snapshot.pct_change) >= price_limit_filter_pct(
+        snapshot.symbol
+    ):
         return False
     raw_score = result.primary.raw_score
     if min_raw_trade_score > 0 and (
@@ -350,3 +413,28 @@ def _rank_key(item: RankedOpportunity) -> tuple[float, float, float, float]:
     rr = plan.reward_r1 if plan else 0.0
     liquidity = math.log10(max(1.0, item.snapshot.amount))
     return (float(item.result.primary.score), liquidity, rr, -abs(item.snapshot.pct_change))
+
+
+def _rank_confirmed(
+    confirmed: list[RankedOpportunity],
+    fetched_by_symbol: dict[str, FetchResult],
+    *,
+    priority_strategy: str | None,
+) -> list[RankedOpportunity]:
+    """Rank eligible candidates without changing the original entry gate."""
+
+    if priority_strategy not in PRICE_ACTION_PRIORITY_STRATEGIES:
+        return sorted(confirmed, key=_rank_key, reverse=True)
+    enriched: list[RankedOpportunity] = []
+    for item in confirmed:
+        fetched = fetched_by_symbol.get(item.snapshot.symbol)
+        overlay = price_action_priority(fetched.bars if fetched is not None else ())
+        enriched.append(RankedOpportunity(item.snapshot, item.result, overlay))
+    return sorted(
+        enriched,
+        key=lambda item: (
+            float(item.price_action.score if item.price_action is not None else -999.0),
+            *_rank_key(item),
+        ),
+        reverse=True,
+    )

@@ -9,11 +9,24 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterable
 
+from .activity_overlay import COMBINED_SIZING_MAX_MULTIPLIER
 from .config import MarketRegimeSettings, PaperTradingSettings
 from .data import normalize_symbol
+from .exit_overlays import (
+    SMALL_CAP_REVERSAL,
+    TREND_PROFIT_TRAIL_ACTIVATE_PCT,
+    TREND_PROFIT_TRAIL_GIVEBACK_PCT,
+    next_trend_profit_trail,
+    small_cap_volume_stagnation_signal,
+)
 from .market_regime import SYSTEMIC_BEAR, TRANSITION
 from .models import Bar
 from .realtime import order_matching_session_open
+from .universe import (
+    is_chinext_symbol,
+    is_star_market_symbol,
+    minimum_buy_quantity,
+)
 
 
 class PaperTradingError(RuntimeError):
@@ -56,6 +69,8 @@ class PaperBroker:
                     max_position_pct REAL NOT NULL,
                     max_positions INTEGER NOT NULL,
                     strict_switch_protection INTEGER NOT NULL DEFAULT 1,
+                    chinext_enabled INTEGER NOT NULL DEFAULT 0,
+                    star_market_enabled INTEGER NOT NULL DEFAULT 0,
                     commission_rate REAL NOT NULL,
                     min_commission REAL NOT NULL,
                     stamp_duty_rate REAL NOT NULL,
@@ -86,6 +101,24 @@ class PaperBroker:
                     signal_return_5d_pct REAL,
                     max_chase_pct REAL,
                     signal_bar_time TEXT,
+                    sizing_multiplier REAL NOT NULL DEFAULT 1,
+                    activity_label TEXT,
+                    activity_annual_limit_ups INTEGER,
+                    activity_recent_limit_ups INTEGER,
+                    activity_heat_rank INTEGER,
+                    activity_as_of TEXT,
+                    activity_peer_confirmed INTEGER,
+                    activity_peer_count INTEGER,
+                    activity_peer_median_return20_pct REAL,
+                    activity_peer_breadth REAL,
+                    activity_strong_bull_boosted INTEGER,
+                    activity_volume_surge INTEGER,
+                    activity_volume_surge_max_ratio REAL,
+                    activity_volume_surge_days INTEGER,
+                    activity_volume_baseline_days INTEGER,
+                    activity_volume_recent_days INTEGER,
+                    activity_volume_surge_threshold REAL,
+                    activity_volume_sizing_multiplier REAL,
                     source TEXT NOT NULL,
                     message TEXT,
                     created_at TEXT NOT NULL,
@@ -107,6 +140,10 @@ class PaperBroker:
                     hard_stop REAL,
                     hard_stop_reason TEXT,
                     highest_price REAL,
+                    trend_trail_high REAL,
+                    trend_trail_stop REAL,
+                    trend_trail_active INTEGER NOT NULL DEFAULT 0,
+                    trend_trail_as_of TEXT,
                     sellable_bars INTEGER NOT NULL DEFAULT 0,
                     breakeven_armed INTEGER NOT NULL DEFAULT 0,
                     strategy TEXT,
@@ -179,9 +216,49 @@ class PaperBroker:
                 "strict_switch_protection",
                 "INTEGER NOT NULL DEFAULT 1",
             )
+            _ensure_column(
+                conn, "settings", "chinext_enabled", "INTEGER NOT NULL DEFAULT 0"
+            )
+            _ensure_column(
+                conn, "settings", "star_market_enabled", "INTEGER NOT NULL DEFAULT 0"
+            )
             _ensure_column(conn, "orders", "signal_atr14", "REAL")
             _ensure_column(conn, "orders", "signal_return_5d_pct", "REAL")
             _ensure_column(conn, "orders", "max_chase_pct", "REAL")
+            _ensure_column(
+                conn, "orders", "sizing_multiplier", "REAL NOT NULL DEFAULT 1"
+            )
+            _ensure_column(conn, "orders", "activity_label", "TEXT")
+            _ensure_column(conn, "orders", "activity_annual_limit_ups", "INTEGER")
+            _ensure_column(conn, "orders", "activity_recent_limit_ups", "INTEGER")
+            _ensure_column(conn, "orders", "activity_heat_rank", "INTEGER")
+            _ensure_column(conn, "orders", "activity_as_of", "TEXT")
+            _ensure_column(conn, "orders", "activity_peer_confirmed", "INTEGER")
+            _ensure_column(conn, "orders", "activity_peer_count", "INTEGER")
+            _ensure_column(
+                conn, "orders", "activity_peer_median_return20_pct", "REAL"
+            )
+            _ensure_column(conn, "orders", "activity_peer_breadth", "REAL")
+            _ensure_column(
+                conn, "orders", "activity_strong_bull_boosted", "INTEGER"
+            )
+            _ensure_column(conn, "orders", "activity_volume_surge", "INTEGER")
+            _ensure_column(
+                conn, "orders", "activity_volume_surge_max_ratio", "REAL"
+            )
+            _ensure_column(conn, "orders", "activity_volume_surge_days", "INTEGER")
+            _ensure_column(
+                conn, "orders", "activity_volume_baseline_days", "INTEGER"
+            )
+            _ensure_column(
+                conn, "orders", "activity_volume_recent_days", "INTEGER"
+            )
+            _ensure_column(
+                conn, "orders", "activity_volume_surge_threshold", "REAL"
+            )
+            _ensure_column(
+                conn, "orders", "activity_volume_sizing_multiplier", "REAL"
+            )
             _ensure_column(
                 conn, "orders", "manual_order_version", "INTEGER NOT NULL DEFAULT 1"
             )
@@ -189,6 +266,15 @@ class PaperBroker:
             _ensure_column(conn, "positions", "hard_stop", "REAL")
             _ensure_column(conn, "positions", "hard_stop_reason", "TEXT")
             _ensure_column(conn, "positions", "highest_price", "REAL")
+            _ensure_column(conn, "positions", "trend_trail_high", "REAL")
+            _ensure_column(conn, "positions", "trend_trail_stop", "REAL")
+            _ensure_column(
+                conn,
+                "positions",
+                "trend_trail_active",
+                "INTEGER NOT NULL DEFAULT 0",
+            )
+            _ensure_column(conn, "positions", "trend_trail_as_of", "TEXT")
             _ensure_column(
                 conn, "positions", "sellable_bars", "INTEGER NOT NULL DEFAULT 0"
             )
@@ -204,6 +290,10 @@ class PaperBroker:
             conn.execute(
                 "UPDATE positions SET highest_price=MAX(avg_cost,last_price) "
                 "WHERE highest_price IS NULL"
+            )
+            conn.execute(
+                "UPDATE positions SET trend_trail_high=avg_cost "
+                "WHERE strategy='trend_pullback' AND trend_trail_high IS NULL"
             )
             now = _now()
             conn.execute(
@@ -226,15 +316,18 @@ class PaperBroker:
                 """
                 INSERT OR IGNORE INTO settings(
                     id,risk_per_trade_pct,max_position_pct,max_positions,strict_switch_protection,
+                    chinext_enabled,star_market_enabled,
                     commission_rate,min_commission,stamp_duty_rate,slippage_bps,enforce_t1,
                     tp1_exit_pct,breakeven_trigger_r,hard_stop_loss_pct,hard_stop_atr_multiple
-                ) VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ) VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     seed.risk_per_trade_pct,
                     seed.max_position_pct,
                     seed.max_positions,
                     int(seed.strict_switch_protection),
+                    int(seed.chinext_enabled),
+                    int(seed.star_market_enabled),
                     seed.commission_rate,
                     seed.min_commission,
                     seed.stamp_duty_rate,
@@ -312,13 +405,29 @@ class PaperBroker:
             trades = [dict(row) for row in conn.execute(
                 "SELECT * FROM trades ORDER BY id DESC LIMIT 300"
             )]
-            curve = [dict(row) for row in conn.execute(
-                "SELECT * FROM equity_snapshots ORDER BY id ASC LIMIT 1000"
-            )]
+            # Read the newest samples, not the oldest 1,000 rows.  Historical
+            # event paths may also have written several snapshots in the same
+            # second, so collapse those duplicates for charting without
+            # destructively rewriting the account database.
+            curve_rows = conn.execute(
+                "SELECT * FROM equity_snapshots ORDER BY id DESC LIMIT 5000"
+            ).fetchall()
+            curve_by_time: dict[str, dict[str, Any]] = {}
+            for row in reversed(curve_rows):
+                point = dict(row)
+                curve_by_time[str(point["recorded_at"])] = point
+            raw_curve = list(curve_by_time.values())
+            # The account ledger intentionally retains every event-driven
+            # snapshot for audit.  A chart, however, must only advance during
+            # continuous matching and should show at most one final state per
+            # minute.  Keeping these two concerns separate avoids deleting
+            # old evidence while preventing pre-open/after-hours writes from
+            # turning the visible line into noise.
+            curve = _session_chart_curve(raw_curve)
             events = [dict(row) for row in conn.execute(
                 "SELECT * FROM events ORDER BY id DESC LIMIT 80"
             )]
-            stats = self._performance_stats(conn, account, curve)
+            stats = self._performance_stats(conn, account, raw_curve)
             return {
                 "mode": "paper",
                 "account": account,
@@ -341,6 +450,8 @@ class PaperBroker:
             "max_position_pct",
             "max_positions",
             "strict_switch_protection",
+            "chinext_enabled",
+            "star_market_enabled",
             "commission_rate",
             "min_commission",
             "stamp_duty_rate",
@@ -358,10 +469,30 @@ class PaperBroker:
         current.update(patch)
         _validate_settings(current)
         assignments = ",".join(f"{key}=?" for key in patch)
-        bool_keys = {"enforce_t1", "strict_switch_protection"}
+        bool_keys = {
+            "enforce_t1",
+            "strict_switch_protection",
+            "chinext_enabled",
+            "star_market_enabled",
+        }
         params = [int(value) if key in bool_keys else value for key, value in patch.items()]
         with self._lock, self._connect() as conn:
             conn.execute(f"UPDATE settings SET {assignments} WHERE id=1", params)
+            now = _now()
+            disabled_patterns: list[str] = []
+            if patch.get("chinext_enabled") is False:
+                disabled_patterns.extend(("300*", "301*"))
+            if patch.get("star_market_enabled") is False:
+                disabled_patterns.extend(("688*", "689*"))
+            if disabled_patterns:
+                symbol_clause = " OR ".join("symbol GLOB ?" for _ in disabled_patterns)
+                conn.execute(
+                    "UPDATE orders SET status='CANCELLED',cancelled_at=?,updated_at=?,"
+                    "message='所属板块权限已关闭，未成交买单自动撤销' "
+                    "WHERE side='BUY' AND status IN ('NEW','PENDING') "
+                    f"AND ({symbol_clause})",
+                    (now, now, *disabled_patterns),
+                )
             self._event(conn, "INFO", "SETTINGS", "模拟交易风控参数已更新")
             return self._settings(conn)
 
@@ -380,9 +511,11 @@ class PaperBroker:
         return enabled
 
     def reset(self, initial_cash: float | None = None) -> None:
-        cash = float(initial_cash or self.settings_seed.initial_cash)
-        if cash <= 0:
-            raise PaperTradingError("初始资金必须大于0")
+        cash = float(
+            self.settings_seed.initial_cash if initial_cash is None else initial_cash
+        )
+        if not math.isfinite(cash) or cash < 10_000:
+            raise PaperTradingError("初始资金必须是至少10,000元的有效数字")
         now = _now()
         with self._lock, self._connect() as conn:
             for table in ("orders", "positions", "trades", "equity_snapshots", "events", "metadata"):
@@ -419,8 +552,17 @@ class PaperBroker:
         price = float(price)
         if not code or side not in {"BUY", "SELL"}:
             raise PaperTradingError("股票代码或买卖方向无效")
-        if quantity <= 0 or quantity % 100:
-            raise PaperTradingError("A股模拟委托数量必须是100股的整数倍")
+        if side == "BUY":
+            with self._lock, self._connect() as permission_conn:
+                self._check_board_permission(permission_conn, code)
+        if quantity <= 0:
+            raise PaperTradingError("A股模拟委托数量必须大于0")
+        if side == "BUY" and quantity < minimum_buy_quantity(code):
+            raise PaperTradingError(
+                f"{code} 模拟买入至少需要{minimum_buy_quantity(code)}股"
+            )
+        if not is_star_market_symbol(code) and quantity % 100:
+            raise PaperTradingError("主板和创业板模拟委托数量必须是100股的整数倍")
         if price <= 0:
             raise PaperTradingError("委托价格必须大于0")
         order_type = str(order_type or "LIMIT").strip().upper()
@@ -434,6 +576,8 @@ class PaperBroker:
         submission_date = quote_time.date() if quote_time is not None else date.today()
         now = _now()
         with self._lock, self._connect() as conn:
+            if side == "BUY":
+                self._check_board_permission(conn, code)
             if side == "SELL":
                 position = conn.execute(
                     "SELECT * FROM positions WHERE symbol=?", (code,)
@@ -513,6 +657,8 @@ class PaperBroker:
         *,
         quantity_scale: float = 1.0,
         target_allocation_pct: float | None = None,
+        sizing_multiplier: float = 1.0,
+        activity_overlay: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         analysis = opportunity.get("analysis") or {}
         primary = analysis.get("primary") or {}
@@ -552,7 +698,53 @@ class PaperBroker:
         quantity_scale = max(0.0, min(1.0, float(quantity_scale)))
         if quantity_scale <= 0:
             return None
+        sizing_multiplier = max(
+            0.0,
+            min(COMBINED_SIZING_MAX_MULTIPLIER, float(sizing_multiplier)),
+        )
+        if sizing_multiplier <= 0:
+            return None
+        activity = dict(activity_overlay or {})
         with self._lock, self._connect() as conn:
+            entry_block_reason = self._auto_entry_block_reason(conn, strategy_key)
+            if entry_block_reason:
+                self._event(
+                    conn,
+                    "INFO",
+                    "RISK",
+                    f"{symbol} {entry_block_reason}，不创建自动买单",
+                )
+                return None
+            if strategy_key == SMALL_CAP_REVERSAL:
+                recent_exit = conn.execute(
+                    "SELECT value FROM metadata WHERE key=?",
+                    (f"volume_stagnation_exit_day:{symbol}",),
+                ).fetchone()
+                signal_bar = _coerce_datetime(analysis.get("bar_time"))
+                if recent_exit is not None:
+                    try:
+                        exit_day = date.fromisoformat(str(recent_exit["value"]))
+                    except ValueError:
+                        exit_day = None
+                    if exit_day is not None and (
+                        (signal_bar is not None and exit_day > signal_bar.date())
+                        or (signal_bar is None and exit_day >= date.today())
+                    ):
+                        self._event(
+                            conn,
+                            "INFO",
+                            "RISK",
+                            f"{symbol} 今日刚执行放量滞涨止盈，不在同一交易日重新买回",
+                        )
+                        return None
+            if not self._board_permission_allowed(conn, symbol):
+                self._event(
+                    conn,
+                    "INFO",
+                    "PERMISSION",
+                    f"{symbol} 所属板块交易权限未开启，不创建自动买单",
+                )
+                return None
             duplicate = conn.execute(
                 "SELECT 1 FROM positions WHERE symbol=? UNION ALL "
                 "SELECT 1 FROM orders WHERE symbol=? AND status IN ('NEW','PENDING') LIMIT 1",
@@ -584,11 +776,20 @@ class PaperBroker:
                 )
             available_buy_cash = max(0.0, account["cash"] - reserved_buy_cash)
             per_share_risk = entry - stop
-            risk_budget = account["equity"] * float(settings["risk_per_trade_pct"])
-            allocation_pct = (
+            risk_budget = (
+                account["equity"]
+                * float(settings["risk_per_trade_pct"])
+                * sizing_multiplier
+            )
+            requested_allocation_pct = (
                 max(0.0, min(1.0, float(target_allocation_pct)))
                 if target_allocation_pct is not None
                 else float(settings["max_position_pct"])
+            )
+            allocation_pct = min(
+                float(settings["max_position_pct"]),
+                requested_allocation_pct
+                * (sizing_multiplier if target_allocation_pct is not None else 1.0),
             )
             allocation = account["equity"] * allocation_pct
             by_risk = risk_budget / per_share_risk
@@ -601,8 +802,13 @@ class PaperBroker:
             sizing_limit = min(by_alloc, by_cash)
             if target_allocation_pct is None:
                 sizing_limit = min(sizing_limit, by_risk)
-            quantity = int((sizing_limit * quantity_scale) // 100 * 100)
-            if quantity < 100:
+            raw_quantity = int(sizing_limit * quantity_scale)
+            quantity = (
+                raw_quantity
+                if is_star_market_symbol(symbol)
+                else int(raw_quantity // 100 * 100)
+            )
+            if quantity < minimum_buy_quantity(symbol):
                 return None
             now = _now()
             cursor = conn.execute(
@@ -610,9 +816,18 @@ class PaperBroker:
                 INSERT INTO orders(
                     symbol,name,side,order_type,status,quantity,requested_price,trigger_price,
                     stop_loss,target1,target2,strategy,signal_score,signal_atr14,
-                    signal_return_5d_pct,max_chase_pct,signal_bar_time,source,
-                    created_at,updated_at,message
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    signal_return_5d_pct,max_chase_pct,signal_bar_time,
+                    sizing_multiplier,activity_label,activity_annual_limit_ups,
+                    activity_recent_limit_ups,activity_heat_rank,activity_as_of,
+                    activity_peer_confirmed,activity_peer_count,
+                    activity_peer_median_return20_pct,activity_peer_breadth,
+                    activity_strong_bull_boosted,
+                    activity_volume_surge,activity_volume_surge_max_ratio,
+                    activity_volume_surge_days,activity_volume_baseline_days,
+                    activity_volume_recent_days,activity_volume_surge_threshold,
+                    activity_volume_sizing_multiplier,
+                    source,created_at,updated_at,message
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     symbol,
@@ -632,12 +847,96 @@ class PaperBroker:
                     signal_return_5d_pct,
                     max_chase_pct,
                     str(analysis.get("bar_time") or ""),
+                    sizing_multiplier,
+                    str(activity.get("label") or "") or None,
+                    (
+                        int(activity["annual_limit_ups"])
+                        if activity.get("annual_limit_ups") is not None
+                        else None
+                    ),
+                    (
+                        int(activity["recent_limit_ups"])
+                        if activity.get("recent_limit_ups") is not None
+                        else None
+                    ),
+                    (
+                        int(activity["heat_rank"])
+                        if activity.get("heat_rank") is not None
+                        else None
+                    ),
+                    str(activity.get("as_of") or "") or None,
+                    (
+                        int(bool(activity["peer_confirmed"]))
+                        if activity.get("peer_confirmed") is not None
+                        else None
+                    ),
+                    (
+                        int(activity["peer_count"])
+                        if activity.get("peer_count") is not None
+                        else None
+                    ),
+                    (
+                        float(activity["peer_median_return20_pct"])
+                        if activity.get("peer_median_return20_pct") is not None
+                        else None
+                    ),
+                    (
+                        float(activity["peer_breadth"])
+                        if activity.get("peer_breadth") is not None
+                        else None
+                    ),
+                    (
+                        int(bool(activity["strong_bull_boosted"]))
+                        if activity.get("strong_bull_boosted") is not None
+                        else None
+                    ),
+                    (
+                        int(bool(activity["volume_surge"]))
+                        if activity.get("volume_surge") is not None
+                        else None
+                    ),
+                    (
+                        float(activity["volume_surge_max_ratio"])
+                        if activity.get("volume_surge_max_ratio") is not None
+                        else None
+                    ),
+                    (
+                        int(activity["volume_surge_days"])
+                        if activity.get("volume_surge_days") is not None
+                        else None
+                    ),
+                    (
+                        int(activity["volume_baseline_days"])
+                        if activity.get("volume_baseline_days") is not None
+                        else None
+                    ),
+                    (
+                        int(activity["volume_recent_days"])
+                        if activity.get("volume_recent_days") is not None
+                        else None
+                    ),
+                    (
+                        float(activity["volume_surge_threshold"])
+                        if activity.get("volume_surge_threshold") is not None
+                        else None
+                    ),
+                    (
+                        float(activity["volume_sizing_multiplier"])
+                        if activity.get("volume_sizing_multiplier") is not None
+                        else None
+                    ),
                     "AUTO_SIGNAL",
                     now,
                     now,
                     (
                         f"等待后续日K触发{order_type}入场"
                         + (f"（市场状态仓位系数{quantity_scale:.0%}）" if quantity_scale < 1 else "")
+                        + (
+                            f"（{str(activity.get('label') or '仓位加成')}，"
+                            f"按原仓位{sizing_multiplier:.2f}倍计算）"
+                            if sizing_multiplier > 1.000001
+                            else ""
+                        )
                     ),
                 ),
             )
@@ -656,6 +955,12 @@ class PaperBroker:
             order = self.submit_signal(
                 item,
                 quantity_scale=float(item.get("_position_scale") or 1.0),
+                sizing_multiplier=float(item.get("_sizing_multiplier") or 1.0),
+                activity_overlay=(
+                    dict(item["_activity_overlay"])
+                    if isinstance(item.get("_activity_overlay"), dict)
+                    else None
+                ),
                 target_allocation_pct=(
                     float(item["_target_allocation_pct"])
                     if item.get("_target_allocation_pct") is not None
@@ -743,7 +1048,11 @@ class PaperBroker:
                     ),
                     key=lambda bar: bar.time,
                 )
-                stop = float(position["stop_loss"] or 0)
+                strategy_stop = float(position["stop_loss"] or 0)
+                trend_trail_stop = _active_trend_profit_trail_stop(
+                    position, trading_date
+                )
+                stop = max(strategy_stop, trend_trail_stop)
                 target2 = float(position["target2"] or 0)
                 if stop and bars and min(bar.low for bar in bars) <= stop:
                     result.update(
@@ -833,24 +1142,38 @@ class PaperBroker:
                 result["status"] = "already_applied"
                 return result
 
-            if state in {SYSTEMIC_BEAR, TRANSITION} or bool(
-                regime_state.get("entry_ma_blocked")
-            ):
-                pending = conn.execute(
+            cancel_all_entries = state in {SYSTEMIC_BEAR, TRANSITION}
+            cancel_trend_entries = bool(regime_state.get("entry_ma_blocked"))
+            if cancel_all_entries or cancel_trend_entries:
+                strategy_clause = "" if cancel_all_entries else "AND strategy='trend_pullback' "
+                select_sql = (
                     "SELECT id FROM orders WHERE symbol=? AND side='BUY' "
-                    "AND source='AUTO_SIGNAL' AND status IN ('NEW','PENDING')",
+                    "AND source='AUTO_SIGNAL' "
+                    + strategy_clause
+                    + "AND status IN ('NEW','PENDING')"
+                )
+                pending = conn.execute(
+                    select_sql,
                     (code,),
                 ).fetchall()
                 if pending:
                     now = _now()
-                    conn.execute(
+                    update_sql = (
                         "UPDATE orders SET status='CANCELLED',cancelled_at=?,updated_at=?,message=? "
                         "WHERE symbol=? AND side='BUY' AND source='AUTO_SIGNAL' "
-                        "AND status IN ('NEW','PENDING')",
+                        + strategy_clause
+                        + "AND status IN ('NEW','PENDING')"
+                    )
+                    conn.execute(
+                        update_sql,
                         (
                             now,
                             now,
-                            "A500市场状态或MA20入场条件变化，撤销旧自动买入挂单",
+                            (
+                                "A500市场状态变化，撤销旧自动买入挂单"
+                                if cancel_all_entries
+                                else "A500前收低于MA20，撤销旧自动趋势买入挂单"
+                            ),
                             code,
                         ),
                     )
@@ -1020,7 +1343,11 @@ class PaperBroker:
                         position = conn.execute(
                             "SELECT * FROM positions WHERE symbol=?", (code,)
                         ).fetchone()
-                stop = float(position["stop_loss"] or 0)
+                strategy_stop = float(position["stop_loss"] or 0)
+                trend_trail_stop = _active_trend_profit_trail_stop(
+                    position, bar.time.date()
+                )
+                stop = max(strategy_stop, trend_trail_stop)
                 target1 = float(position["target1"] or 0)
                 target2 = float(position["target2"] or 0)
                 settings = self._settings(conn)
@@ -1045,11 +1372,16 @@ class PaperBroker:
                         hard_stop > float(position["initial_stop"] or 0) + 1e-9
                         and abs(stop - hard_stop) <= 1e-9
                     )
-                    exit_reason = (
-                        str(position["hard_stop_reason"] or "硬止损")
-                        if hard_stop_active
-                        else "自动止损"
-                    )
+                    if trend_trail_stop > 0 and trend_trail_stop >= strategy_stop:
+                        exit_reason = (
+                            f"趋势盈利回撤超过{TREND_PROFIT_TRAIL_GIVEBACK_PCT:g}%止盈"
+                        )
+                    else:
+                        exit_reason = (
+                            str(position["hard_stop_reason"] or "硬止损")
+                            if hard_stop_active
+                            else "自动止损"
+                        )
                     self._sell_position(
                         conn,
                         position,
@@ -1067,7 +1399,7 @@ class PaperBroker:
                         and tp1_exit_pct > 0
                     ):
                         first_qty = _partial_quantity(
-                            int(position["quantity"]), tp1_exit_pct
+                            int(position["quantity"]), tp1_exit_pct, symbol=code
                         )
                         self._sell_position(
                             conn,
@@ -1095,7 +1427,7 @@ class PaperBroker:
                 elif target1 and not int(position["target1_hit"]) and bar.high >= target1:
                     if tp1_exit_pct > 0:
                         qty = _partial_quantity(
-                            int(position["quantity"]), tp1_exit_pct
+                            int(position["quantity"]), tp1_exit_pct, symbol=code
                         )
                         self._sell_position(
                             conn,
@@ -1155,6 +1487,9 @@ class PaperBroker:
                 (bar_key, stamp),
             )
             self._record_equity(conn)
+        # Commit the bar lifecycle first, then freeze any newly observed trend
+        # high and maintain its visible T+1 conditional sell order.
+        self.refresh_trend_profit_trails({code: (bar,)})
         return messages
 
     def open_symbols(self) -> tuple[str, ...]:
@@ -1285,14 +1620,42 @@ class PaperBroker:
                                 ),
                             )
                             continue
+                        is_stagnation_exit = (
+                            str(order["source"] or "") == "VOLUME_STAGNATION_EXIT"
+                        )
+                        is_trend_trail = (
+                            str(order["source"] or "") == "TREND_PROFIT_TRAIL"
+                        )
+                        sell_reason = (
+                            "前日放量滞涨止盈"
+                            if is_stagnation_exit
+                            else (
+                                f"趋势盈利回撤超过{TREND_PROFIT_TRAIL_GIVEBACK_PCT:g}%止盈"
+                                if is_trend_trail
+                                else "盘中价格触发卖出挂单"
+                            )
+                        )
                         self._fill_sell_order(
                             conn,
                             int(order["id"]),
                             current_price,
-                            "盘中价格触发卖出挂单",
+                            sell_reason,
                             traded_at=quote_time,
                         )
-                        messages.append(f"{code} 盘中卖出挂单已触发")
+                        if is_stagnation_exit:
+                            conn.execute(
+                                "INSERT INTO metadata(key,value) VALUES(?,?) "
+                                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                                (
+                                    f"volume_stagnation_exit_day:{code}",
+                                    quote_time.date().isoformat(),
+                                ),
+                            )
+                            messages.append(f"{code} 前日放量滞涨止盈已执行")
+                        elif is_trend_trail:
+                            messages.append(f"{code} 趋势盈利回撤保护已执行")
+                        else:
+                            messages.append(f"{code} 盘中卖出挂单已触发")
                 except PaperTradingError as exc:
                     now = _now()
                     conn.execute(
@@ -1341,7 +1704,11 @@ class PaperBroker:
                 t1_locked = bool(settings["enforce_t1"]) and bool(
                     opened and opened >= quote_time.date()
                 )
-                stop = float(position["stop_loss"] or 0)
+                strategy_stop = float(position["stop_loss"] or 0)
+                trend_trail_stop = _active_trend_profit_trail_stop(
+                    position, quote_time.date()
+                )
+                stop = max(strategy_stop, trend_trail_stop)
                 target1 = float(position["target1"] or 0)
                 target2 = float(position["target2"] or 0)
                 tp1_exit_pct = _strategy_tp1_exit_pct(
@@ -1359,11 +1726,16 @@ class PaperBroker:
                         hard_stop > float(position["initial_stop"] or 0) + 1e-9
                         and abs(stop - hard_stop) <= 1e-9
                     )
-                    reason = (
-                        str(position["hard_stop_reason"] or "最大亏损保护")
-                        if hard_stop_active
-                        else "盘中触发保护价"
-                    )
+                    if trend_trail_stop > 0 and trend_trail_stop >= strategy_stop:
+                        reason = (
+                            f"趋势盈利回撤超过{TREND_PROFIT_TRAIL_GIVEBACK_PCT:g}%止盈"
+                        )
+                    else:
+                        reason = (
+                            str(position["hard_stop_reason"] or "最大亏损保护")
+                            if hard_stop_active
+                            else "盘中触发保护价"
+                        )
                     self._sell_position(
                         conn,
                         position,
@@ -1382,7 +1754,7 @@ class PaperBroker:
                         and tp1_exit_pct > 0
                     ):
                         first_qty = _partial_quantity(
-                            int(position["quantity"]), tp1_exit_pct
+                            int(position["quantity"]), tp1_exit_pct, symbol=code
                         )
                         self._sell_position(
                             conn,
@@ -1416,7 +1788,7 @@ class PaperBroker:
                 ):
                     if tp1_exit_pct > 0:
                         quantity = _partial_quantity(
-                            int(position["quantity"]), tp1_exit_pct
+                            int(position["quantity"]), tp1_exit_pct, symbol=code
                         )
                         self._sell_position(
                             conn,
@@ -1487,10 +1859,114 @@ class PaperBroker:
                 changed += int(cursor.rowcount)
         return changed
 
+    def record_intraday_equity(
+        self,
+        sampled_at: datetime | None = None,
+        *,
+        min_interval_seconds: int = 60,
+    ) -> bool:
+        """Persist one timed equity point during continuous A-share trading.
+
+        Event-driven snapshots remain intact.  This sampler only fills the
+        time axis while the market is actually open and refuses to create
+        multiple points inside the configured interval.
+        """
+
+        current = sampled_at or datetime.now()
+        if not order_matching_session_open(current):
+            return False
+        timestamp = current.isoformat(timespec="seconds")
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT recorded_at FROM equity_snapshots ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if row is not None:
+                try:
+                    previous = datetime.fromisoformat(str(row["recorded_at"]))
+                    previous = previous.replace(tzinfo=None)
+                    comparable_current = current.replace(tzinfo=None)
+                    elapsed = (comparable_current - previous).total_seconds()
+                    if 0 <= elapsed < max(1, int(min_interval_seconds)):
+                        return False
+                except ValueError:
+                    pass
+            self._record_equity(conn, recorded_at=timestamp)
+        return True
+
     def get_metadata(self, key: str) -> str | None:
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
             return str(row["value"]) if row else None
+
+    def get_auto_entry_gate(self, strategy: str) -> dict[str, Any]:
+        """Return the persisted automatic-entry gate for one strategy."""
+
+        with self._lock, self._connect() as conn:
+            return self._auto_entry_gate(conn, strategy)
+
+    def set_auto_entry_gate(
+        self,
+        strategy: str,
+        *,
+        blocked: bool,
+        reason: str,
+        evaluated_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist one automatic-entry gate and cancel now-invalid pending buys.
+
+        The gate is deliberately enforced by the broker as well as the scanner.
+        A pending automatic order can therefore never fill merely because it was
+        created before the latest market-state refresh.  Explicit manual orders
+        and every sell order remain outside this gate.
+        """
+
+        strategy_key = str(strategy or "").strip()
+        if not strategy_key:
+            raise PaperTradingError("自动新仓门控缺少策略标识")
+        payload = {
+            "strategy": strategy_key,
+            "blocked": bool(blocked),
+            "reason": str(reason or "自动策略风险门控"),
+            "evaluated_at": str(evaluated_at or _now()),
+        }
+        metadata_key = f"auto_entry_gate:{strategy_key}"
+        now = _now()
+        with self._lock, self._connect() as conn:
+            previous = self._auto_entry_gate(conn, strategy_key)
+            conn.execute(
+                "INSERT INTO metadata(key,value) VALUES(?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (metadata_key, json.dumps(payload, ensure_ascii=False)),
+            )
+            cancelled = 0
+            if blocked:
+                rows = conn.execute(
+                    "SELECT id FROM orders WHERE source='AUTO_SIGNAL' AND side='BUY' "
+                    "AND strategy=? AND status IN ('NEW','PENDING')",
+                    (strategy_key,),
+                ).fetchall()
+                if rows:
+                    conn.execute(
+                        "UPDATE orders SET status='CANCELLED',cancelled_at=?,updated_at=?,message=? "
+                        "WHERE source='AUTO_SIGNAL' AND side='BUY' AND strategy=? "
+                        "AND status IN ('NEW','PENDING')",
+                        (now, now, payload["reason"], strategy_key),
+                    )
+                    cancelled = len(rows)
+            changed = bool(previous.get("blocked")) != bool(blocked)
+            if changed or cancelled:
+                self._event(
+                    conn,
+                    "WARNING" if blocked else "INFO",
+                    "RISK",
+                    (
+                        f"{strategy_key} 自动新仓门已关闭：{payload['reason']}"
+                        + (f"；撤销{cancelled}笔旧自动买单" if cancelled else "")
+                        if blocked
+                        else f"{strategy_key} 自动新仓门已恢复：{payload['reason']}"
+                    ),
+                )
+        return {**payload, "cancelled_orders": cancelled}
 
     def set_metadata(self, key: str, value: str) -> None:
         with self._lock, self._connect() as conn:
@@ -1499,6 +1975,38 @@ class PaperBroker:
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (key, value),
             )
+
+    def _auto_entry_gate(
+        self, conn: sqlite3.Connection, strategy: str
+    ) -> dict[str, Any]:
+        strategy_key = str(strategy or "").strip()
+        row = conn.execute(
+            "SELECT value FROM metadata WHERE key=?",
+            (f"auto_entry_gate:{strategy_key}",),
+        ).fetchone()
+        if row is None:
+            return {
+                "strategy": strategy_key,
+                "blocked": False,
+                "reason": "尚未设置自动新仓门控",
+                "evaluated_at": None,
+            }
+        try:
+            value = json.loads(str(row["value"]))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            value = {}
+        return {
+            "strategy": strategy_key,
+            "blocked": bool(value.get("blocked")),
+            "reason": str(value.get("reason") or "自动策略风险门控"),
+            "evaluated_at": value.get("evaluated_at"),
+        }
+
+    def _auto_entry_block_reason(
+        self, conn: sqlite3.Connection, strategy: str
+    ) -> str | None:
+        gate = self._auto_entry_gate(conn, strategy)
+        return str(gate["reason"]) if gate.get("blocked") else None
 
     def delete_metadata(self, key: str) -> None:
         with self._lock, self._connect() as conn:
@@ -1634,6 +2142,16 @@ class PaperBroker:
                 )
                 if held_strategy == target_strategy and not leave_target_set:
                     continue
+                # A route exit is stronger than the trend profit-protection
+                # order.  Replace that conditional sell so it cannot prevent
+                # the mandatory next-session exit from being queued.
+                conn.execute(
+                    "UPDATE orders SET status='CANCELLED',cancelled_at=?,updated_at=?,"
+                    "message='策略已经切换，由旧策略退出单接管' "
+                    "WHERE symbol=? AND side='SELL' AND source='TREND_PROFIT_TRAIL' "
+                    "AND status IN ('NEW','PENDING')",
+                    (now, now, position["symbol"]),
+                )
                 duplicate = conn.execute(
                     "SELECT 1 FROM orders WHERE symbol=? AND side='SELL' "
                     "AND status IN ('NEW','PENDING') LIMIT 1",
@@ -1683,6 +2201,311 @@ class PaperBroker:
                     "STRATEGY",
                     f"{position['symbol']} 已挂出旧策略退出单，等待开盘撮合",
                 )
+        return created
+
+    def refresh_trend_profit_trails(
+        self,
+        histories: dict[str, Iterable[Bar]],
+    ) -> list[dict[str, Any]]:
+        """Freeze trend profit-protection prices from closed daily bars.
+
+        A high observed on T can only raise the resting stop for T+1.  Repeated
+        morning scans see the same latest closed bar and therefore do not reset
+        the signal date or accidentally turn T+1 back into T.
+        """
+
+        changed_orders: list[dict[str, Any]] = []
+        now = _now()
+        latest_as_of: str | None = None
+        evaluated = 0
+        armed = 0
+        with self._lock, self._connect() as conn:
+            positions = conn.execute(
+                "SELECT * FROM positions WHERE strategy='trend_pullback' ORDER BY symbol"
+            ).fetchall()
+            for original in positions:
+                symbol = str(original["symbol"])
+                bars = tuple(
+                    sorted(
+                        (bar for bar in histories.get(symbol, ()) if bar.closed),
+                        key=lambda bar: bar.time,
+                    )
+                )
+                if not bars:
+                    continue
+                evaluated += 1
+                latest = bars[-1]
+                latest_date = latest.time.date()
+                latest_as_of = max(latest_as_of or "", latest_date.isoformat())
+                previous_as_of = _parse_date(original["trend_trail_as_of"])
+                if previous_as_of is not None and previous_as_of >= latest_date:
+                    if int(original["trend_trail_active"] or 0):
+                        armed += 1
+                    continue
+
+                opened = _parse_date(original["opened_at"])
+                high_water = float(original["trend_trail_high"] or original["avg_cost"])
+                active = bool(original["trend_trail_active"])
+                stop = float(original["trend_trail_stop"] or 0)
+                for bar in bars:
+                    bar_date = bar.time.date()
+                    if previous_as_of is not None and bar_date <= previous_as_of:
+                        continue
+                    # A fill can happen after the day's high.  Never use the
+                    # high from an initial or additional buy day.
+                    bought_that_day = conn.execute(
+                        "SELECT 1 FROM trades WHERE symbol=? AND side='BUY' "
+                        "AND substr(traded_at,1,10)=? LIMIT 1",
+                        (symbol, bar_date.isoformat()),
+                    ).fetchone()
+                    if (opened is not None and bar_date <= opened) or bought_that_day:
+                        continue
+                    updated = next_trend_profit_trail(
+                        avg_cost=float(original["avg_cost"]),
+                        previous_high=high_water,
+                        observed_high=float(bar.high),
+                        was_active=active,
+                    )
+                    high_water = float(updated["high_water"])
+                    active = bool(updated["active"])
+                    stop = float(updated["stop"])
+
+                rounded_stop = _round_price(stop) if active and stop > 0 else None
+                conn.execute(
+                    "UPDATE positions SET trend_trail_high=?,trend_trail_stop=?,"
+                    "trend_trail_active=?,trend_trail_as_of=?,updated_at=? WHERE symbol=?",
+                    (
+                        high_water,
+                        rounded_stop,
+                        int(active),
+                        latest_date.isoformat(),
+                        now,
+                        symbol,
+                    ),
+                )
+                if not active or rounded_stop is None:
+                    continue
+                armed += 1
+                message = (
+                    f"盈利达到{TREND_PROFIT_TRAIL_ACTIVATE_PCT:g}%后保护已启动；"
+                    f"按前日最高价回吐{TREND_PROFIT_TRAIL_GIVEBACK_PCT:g}%设置，"
+                    f"当前保护价{rounded_stop:.3f}，下一交易日生效"
+                )
+                existing = conn.execute(
+                    "SELECT * FROM orders WHERE symbol=? AND side='SELL' "
+                    "AND source='TREND_PROFIT_TRAIL' AND status IN ('NEW','PENDING') "
+                    "ORDER BY id DESC LIMIT 1",
+                    (symbol,),
+                ).fetchone()
+                unrelated = conn.execute(
+                    "SELECT 1 FROM orders WHERE symbol=? AND side='SELL' "
+                    "AND source<>'TREND_PROFIT_TRAIL' AND status IN ('NEW','PENDING') LIMIT 1",
+                    (symbol,),
+                ).fetchone()
+                signal_time = f"{latest_date.isoformat()}T15:00:00"
+                if existing is not None:
+                    conn.execute(
+                        "UPDATE orders SET quantity=?,requested_price=?,trigger_price=?,"
+                        "signal_bar_time=?,message=?,updated_at=? WHERE id=?",
+                        (
+                            int(original["quantity"]),
+                            rounded_stop,
+                            rounded_stop,
+                            signal_time,
+                            message,
+                            now,
+                            int(existing["id"]),
+                        ),
+                    )
+                    changed_orders.append(
+                        dict(
+                            conn.execute(
+                                "SELECT * FROM orders WHERE id=?", (int(existing["id"]),)
+                            ).fetchone()
+                        )
+                    )
+                elif unrelated is None:
+                    cursor = conn.execute(
+                        """
+                        INSERT INTO orders(
+                            symbol,name,side,order_type,status,quantity,requested_price,
+                            trigger_price,strategy,signal_bar_time,source,message,
+                            created_at,updated_at
+                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        """,
+                        (
+                            symbol,
+                            original["name"],
+                            "SELL",
+                            "CONDITION_DOWN",
+                            "PENDING",
+                            int(original["quantity"]),
+                            rounded_stop,
+                            rounded_stop,
+                            "trend_pullback",
+                            signal_time,
+                            "TREND_PROFIT_TRAIL",
+                            message,
+                            now,
+                            now,
+                        ),
+                    )
+                    order_id = int(cursor.lastrowid)
+                    changed_orders.append(
+                        dict(
+                            conn.execute(
+                                "SELECT * FROM orders WHERE id=?", (order_id,)
+                            ).fetchone()
+                        )
+                    )
+                    self._event(
+                        conn,
+                        "INFO",
+                        "RISK",
+                        f"{symbol} 趋势盈利保护价已更新至{rounded_stop:.3f}，次日生效",
+                    )
+            summary = {
+                "as_of": latest_as_of,
+                "evaluated_positions": evaluated,
+                "armed_positions": armed,
+                "changed_orders": len(changed_orders),
+                "activate_pct": TREND_PROFIT_TRAIL_ACTIVATE_PCT,
+                "giveback_pct": TREND_PROFIT_TRAIL_GIVEBACK_PCT,
+            }
+            conn.execute(
+                "INSERT INTO metadata(key,value) VALUES(?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (
+                    "trend_profit_trail_last_scan",
+                    json.dumps(summary, ensure_ascii=False, sort_keys=True),
+                ),
+            )
+        return changed_orders
+
+    def queue_small_cap_volume_stagnation_exits(
+        self,
+        histories: dict[str, Iterable[Bar]],
+    ) -> list[dict[str, Any]]:
+        """Queue the frozen small-cap volume-stagnation take-profit orders.
+
+        The newest completed daily bar is T.  A MARKET sell remains pending
+        with ``signal_bar_time=T`` and therefore cannot match until a live
+        quote from a later trading date arrives.  SQLite persistence makes the
+        decision survive a dashboard restart between T close and T+1 open.
+        """
+
+        created: list[dict[str, Any]] = []
+        evaluated = 0
+        triggered = 0
+        now = _now()
+        latest_as_of: str | None = None
+        with self._lock, self._connect() as conn:
+            positions = conn.execute(
+                "SELECT * FROM positions WHERE strategy=? ORDER BY symbol",
+                (SMALL_CAP_REVERSAL,),
+            ).fetchall()
+            for position in positions:
+                symbol = str(position["symbol"])
+                signal = small_cap_volume_stagnation_signal(
+                    histories.get(symbol, ()),
+                    avg_cost=float(position["avg_cost"]),
+                )
+                signal["symbol"] = symbol
+                evaluated += 1
+                as_of_raw = signal.get("as_of")
+                latest_as_of = max(latest_as_of or "", str(as_of_raw or "")) or latest_as_of
+                as_of = None
+                if as_of_raw:
+                    try:
+                        as_of = date.fromisoformat(str(as_of_raw))
+                    except ValueError:
+                        as_of = None
+                opened = _parse_date(position["opened_at"])
+                if bool(signal.get("triggered")) and (
+                    as_of is None or (opened is not None and opened >= as_of)
+                ):
+                    signal["triggered"] = False
+                    signal["reason"] = "观察日当天刚买入，不使用同日收盘生成退出信号"
+                conn.execute(
+                    "INSERT INTO metadata(key,value) VALUES(?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (
+                        f"volume_stagnation_last:{symbol}",
+                        json.dumps(signal, ensure_ascii=False, sort_keys=True),
+                    ),
+                )
+                if not bool(signal.get("triggered")):
+                    continue
+                triggered += 1
+                duplicate = conn.execute(
+                    "SELECT 1 FROM orders WHERE symbol=? AND side='SELL' "
+                    "AND status IN ('NEW','PENDING') LIMIT 1",
+                    (symbol,),
+                ).fetchone()
+                if duplicate:
+                    continue
+                requested_price = float(
+                    signal.get("latest_close") or position["last_price"] or 0
+                )
+                message = (
+                    "放量滞涨止盈已确认："
+                    f"量比{float(signal.get('volume_ratio') or 0):.2f}，"
+                    f"持仓浮盈{float(signal.get('gain_pct') or 0):.2f}%，"
+                    "等待下一交易日连续竞价开始后按首个有效价格卖出"
+                )
+                cursor = conn.execute(
+                    """
+                    INSERT INTO orders(
+                        symbol,name,side,order_type,status,quantity,requested_price,
+                        trigger_price,strategy,signal_bar_time,source,message,
+                        created_at,updated_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        symbol,
+                        position["name"],
+                        "SELL",
+                        "MARKET",
+                        "PENDING",
+                        int(position["quantity"]),
+                        requested_price,
+                        requested_price,
+                        SMALL_CAP_REVERSAL,
+                        f"{as_of.isoformat()}T15:00:00" if as_of is not None else None,
+                        "VOLUME_STAGNATION_EXIT",
+                        message,
+                        now,
+                        now,
+                    ),
+                )
+                order_id = int(cursor.lastrowid)
+                created.append(
+                    dict(
+                        conn.execute(
+                            "SELECT * FROM orders WHERE id=?", (order_id,)
+                        ).fetchone()
+                    )
+                )
+                self._event(
+                    conn,
+                    "INFO",
+                    "RISK",
+                    f"{symbol} 放量滞涨止盈已挂出，等待下一交易日开盘",
+                )
+            summary = {
+                "as_of": latest_as_of,
+                "evaluated_positions": evaluated,
+                "triggered_positions": triggered,
+                "queued_orders": len(created),
+            }
+            conn.execute(
+                "INSERT INTO metadata(key,value) VALUES(?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (
+                    "volume_stagnation_last_scan",
+                    json.dumps(summary, ensure_ascii=False, sort_keys=True),
+                ),
+            )
         return created
 
     def apply_strict_route_before_bar(
@@ -1759,6 +2582,15 @@ class PaperBroker:
         traded_at: datetime | None = None,
     ) -> None:
         order = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
+        if order is None:
+            raise PaperTradingError("买入委托不存在")
+        if str(order["source"] or "") == "AUTO_SIGNAL":
+            entry_block_reason = self._auto_entry_block_reason(
+                conn, str(order["strategy"] or "")
+            )
+            if entry_block_reason:
+                raise PaperTradingError(entry_block_reason)
+        self._check_board_permission(conn, str(order["symbol"]))
         settings = self._settings(conn)
         slip = float(settings["slippage_bps"]) / 10_000
         if str(order["order_type"] or "").upper() == "LIMIT":
@@ -1822,6 +2654,8 @@ class PaperBroker:
         if existing:
             new_qty = int(existing["quantity"]) + quantity
             new_cost = (float(existing["avg_cost"]) * int(existing["quantity"]) + total) / new_qty
+            updated_strategy = str(order["strategy"] or existing["strategy"] or "")
+            trend_trail_high = new_cost if updated_strategy == "trend_pullback" else None
             conn.execute(
                 """
                 UPDATE positions SET quantity=?,avg_cost=?,last_price=?,
@@ -1831,6 +2665,8 @@ class PaperBroker:
                         THEN ? ELSE hard_stop_reason END,
                     hard_stop=MAX(COALESCE(hard_stop,0),COALESCE(?,0)),breakeven_armed=0,
                     target1=COALESCE(?,target1),target2=COALESCE(?,target2),strategy=COALESCE(?,strategy),
+                    trend_trail_high=?,trend_trail_stop=NULL,trend_trail_active=0,
+                    trend_trail_as_of=NULL,
                     updated_at=? WHERE symbol=?
                 """,
                 (
@@ -1845,6 +2681,7 @@ class PaperBroker:
                     order["target1"],
                     position_target2,
                     order["strategy"],
+                    trend_trail_high,
                     now,
                     order["symbol"],
                 ),
@@ -1855,8 +2692,9 @@ class PaperBroker:
                 INSERT INTO positions(
                     symbol,name,quantity,avg_cost,last_price,stop_loss,initial_stop,hard_stop,
                     hard_stop_reason,target1,target2,highest_price,sellable_bars,
-                    breakeven_armed,strategy,opened_at,updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    breakeven_armed,strategy,trend_trail_high,trend_trail_stop,
+                    trend_trail_active,trend_trail_as_of,opened_at,updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     order["symbol"],
@@ -1874,6 +2712,12 @@ class PaperBroker:
                     0,
                     0,
                     order["strategy"],
+                    total / quantity
+                    if str(order["strategy"] or "") == "trend_pullback"
+                    else None,
+                    None,
+                    0,
+                    None,
                     now,
                     now,
                 ),
@@ -1959,6 +2803,12 @@ class PaperBroker:
         else:
             price = _round_price(reference_price * (1 - slip))
         quantity = min(int(quantity), int(position["quantity"]))
+        if (
+            is_star_market_symbol(str(position["symbol"]))
+            and int(position["quantity"]) >= 200
+            and quantity < 200
+        ):
+            raise PaperTradingError("科创板单笔卖出至少200股；不足200股的余股需一次性卖出")
         gross = price * quantity
         commission = max(float(settings["min_commission"]), gross * float(settings["commission_rate"]))
         stamp = gross * float(settings["stamp_duty_rate"])
@@ -2216,9 +3066,32 @@ class PaperBroker:
         result["strict_switch_protection"] = bool(
             row["strict_switch_protection"]
         )
+        result["chinext_enabled"] = bool(row["chinext_enabled"])
+        result["star_market_enabled"] = bool(row["star_market_enabled"])
         return result
 
-    def _record_equity(self, conn: sqlite3.Connection) -> None:
+    def _board_permission_allowed(
+        self, conn: sqlite3.Connection, symbol: str
+    ) -> bool:
+        settings = self._settings(conn)
+        if is_chinext_symbol(symbol):
+            return bool(settings["chinext_enabled"])
+        if is_star_market_symbol(symbol):
+            return bool(settings["star_market_enabled"])
+        return True
+
+    def _check_board_permission(
+        self, conn: sqlite3.Connection, symbol: str
+    ) -> None:
+        settings = self._settings(conn)
+        if is_chinext_symbol(symbol) and not settings["chinext_enabled"]:
+            raise PaperTradingError("创业板交易权限未开启，不能买入300/301开头股票")
+        if is_star_market_symbol(symbol) and not settings["star_market_enabled"]:
+            raise PaperTradingError("科创板交易权限未开启，不能买入688/689开头股票")
+
+    def _record_equity(
+        self, conn: sqlite3.Connection, *, recorded_at: str | None = None
+    ) -> None:
         account = self._account_summary(conn)
         conn.execute(
             """
@@ -2227,7 +3100,7 @@ class PaperBroker:
             ) VALUES(?,?,?,?,?,?)
             """,
             (
-                _now(),
+                recorded_at or _now(),
                 account["cash"],
                 account["market_value"],
                 account["equity"],
@@ -2267,11 +3140,17 @@ def _validate_settings(values: dict[str, Any]) -> None:
         raise PaperTradingError("ATR硬止损倍数不能为负数")
 
 
-def _partial_quantity(quantity: int, fraction: float = 0.5) -> int:
+def _partial_quantity(
+    quantity: int, fraction: float = 0.5, *, symbol: str = ""
+) -> int:
     if fraction <= 0:
         return 0
     if quantity <= 100 or fraction >= 1:
         return quantity
+    if is_star_market_symbol(symbol):
+        if quantity < 200:
+            return quantity
+        return min(quantity, max(200, int(quantity * fraction)))
     return max(100, int((quantity * fraction) // 100 * 100))
 
 
@@ -2293,6 +3172,21 @@ def _strategy_breakeven_trigger_r(strategy: str, configured: float) -> float:
     if strategy == "leader_breakout_sentiment":
         return 1.2
     return configured
+
+
+def _active_trend_profit_trail_stop(
+    position: sqlite3.Row, trading_date: date
+) -> float:
+    """Return only a stop frozen by an earlier closed trading day."""
+
+    if str(position["strategy"] or "") != "trend_pullback":
+        return 0.0
+    if not int(position["trend_trail_active"] or 0):
+        return 0.0
+    as_of = _parse_date(position["trend_trail_as_of"])
+    if as_of is None or as_of >= trading_date:
+        return 0.0
+    return max(0.0, float(position["trend_trail_stop"] or 0))
 
 
 def _trend_signal_overheated(strategy: str, return_5d_pct: float) -> bool:
@@ -2417,6 +3311,19 @@ def _coerce_datetime(value: datetime | str | None) -> datetime | None:
         return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
         return None
+
+
+def _session_chart_curve(points: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return minute-final equity points from continuous A-share sessions."""
+
+    by_minute: dict[str, dict[str, Any]] = {}
+    for point in points:
+        timestamp = _coerce_datetime(point.get("recorded_at"))
+        if timestamp is None or not order_matching_session_open(timestamp):
+            continue
+        minute_key = timestamp.isoformat(timespec="minutes")
+        by_minute[minute_key] = point
+    return list(by_minute.values())
 
 
 def _now() -> str:

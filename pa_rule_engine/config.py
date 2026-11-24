@@ -110,12 +110,14 @@ class MarketRegimeSettings:
 
 @dataclass(frozen=True)
 class PaperTradingSettings:
-    initial_cash: float = 1_000_000.0
+    initial_cash: float = 500_000.0
     database_path: str = "data/paper_trading.db"
     risk_per_trade_pct: float = 0.01
-    max_position_pct: float = 0.15
+    max_position_pct: float = 0.20
     max_positions: int = 8
     strict_switch_protection: bool = True
+    chinext_enabled: bool = False
+    star_market_enabled: bool = False
     commission_rate: float = 0.00025
     min_commission: float = 5.0
     stamp_duty_rate: float = 0.0005

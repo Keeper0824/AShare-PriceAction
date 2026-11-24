@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import socket
 import threading
+import time
 import traceback
 import webbrowser
 from dataclasses import replace
@@ -13,14 +15,48 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from .activity_overlay import (
+    ACTIVITY_ANNUAL_LIMIT_UPS,
+    ACTIVITY_BASE_MULTIPLIER,
+    ACTIVITY_HEAT_TOP_N,
+    ACTIVITY_HOT_MULTIPLIER,
+    ACTIVITY_MAX_MULTIPLIER,
+    ACTIVITY_PEER_CONFIRMED_MULTIPLIER,
+    ACTIVITY_RECENT_LIMIT_UPS,
+    ACTIVITY_STRONG_BULL_MULTIPLIER,
+    COMBINED_SIZING_MAX_MULTIPLIER,
+    VOLUME_SURGE_BASELINE_DAYS,
+    VOLUME_SURGE_MINIMUM_DAYS,
+    VOLUME_SURGE_MULTIPLE,
+    VOLUME_SURGE_RECENT_DAYS,
+    VOLUME_SURGE_SIZING_MULTIPLIER,
+    compute_activity_overlays,
+    compute_peer_strength,
+    needs_extended_annual_history,
+)
 from .config import AppConfig
+from .background_checks import BackgroundChecks, readable_error
+from .data import DataError
+from .exit_overlays import (
+    TREND_PROFIT_TRAIL_ACTIVATE_PCT,
+    TREND_PROFIT_TRAIL_GIVEBACK_PCT,
+    VOLUME_STAGNATION_BASELINE_DAYS,
+    VOLUME_STAGNATION_MAX_CLOSE_LOCATION,
+    VOLUME_STAGNATION_MAX_RETURN_PCT,
+    VOLUME_STAGNATION_MIN_GAIN_PCT,
+    VOLUME_STAGNATION_MIN_HIGH_RETURN_PCT,
+    VOLUME_STAGNATION_MIN_RETURN_PCT,
+    VOLUME_STAGNATION_MULTIPLE,
+)
 from .market import MarketScanResult, MarketWideScanner, RankedOpportunity
+from .market_feeds import ResilientKlineProvider, ResilientRealtimeProvider, ResilientUniverseProvider
 from .market_regime import A500SlowRegime, order_policy, unknown_state
 from .paper_broker import PaperBroker, PaperTradingError
 from .portfolio_router import (
     CASH,
     CROWDING,
     FROZEN_PARAMETERS,
+    NEW_BOARD_TREND_POSITION_SCALE,
     ROUTER_HISTORY_REPLAY_DAYS,
     ROUTER_HISTORY_STATE_VERSION,
     ROUTED_STRATEGIES,
@@ -28,6 +64,7 @@ from .portfolio_router import (
     STRICT_CASH_GATE_PROFILE,
     StrictSingleCashGateRouter,
     compute_cross_section_metrics,
+    new_board_trend_overlay_allowed,
     select_portfolio_symbols,
 )
 from .realtime import (
@@ -53,6 +90,7 @@ from .strategy_router import (
     trend_public_style_gate,
 )
 from .models import StrategyCandidate, TradePlan
+from .universe import is_main_board_symbol
 
 
 class DashboardApplication:
@@ -127,10 +165,19 @@ class DashboardApplication:
         self.broker.set_metadata("installed_router_profile", STRICT_CASH_GATE_PROFILE)
         if self.broker.get_metadata("last_scan_strategy_key") is None:
             self.broker.set_metadata("last_scan_strategy_key", self.active_strategy)
-        self.realtime_provider = EastMoneyRealtimeProvider()
-        self.analysis_service = AnalysisService(self.config)
-        self.scanner = MarketWideScanner(self.config, self.analysis_service)
+        self.realtime_provider = ResilientRealtimeProvider()
+        self.analysis_service = AnalysisService(self.config, provider=ResilientKlineProvider())
+        self.scanner = MarketWideScanner(
+            self.config, self.analysis_service,
+            universe_provider=ResilientUniverseProvider(
+                cache_path="cache/a_share_universe_multisource_v1.json",
+                cache_hours=self.config.market_scan.universe_cache_hours),
+        )
         self._status_lock = threading.RLock()
+        self._regime_fetch_lock = threading.RLock()
+        self._background_checks = BackgroundChecks()
+        self._scan_retry_at = 0.
+        self._scan_failures = 0
         self._regime_model: A500SlowRegime | None = None
         self._a500_bars = ()
         self._regime_refreshed_at: datetime | None = None
@@ -146,6 +193,16 @@ class DashboardApplication:
             "fast_rise": False,
             "range_rotation": False,
         }
+        self._portfolio_cross = compute_cross_section_metrics((), {})
+        self._activity_history_cache: dict[tuple[str, str], Any] = {}
+        self._last_activity_overlay_summary: dict[str, Any] = {
+            "enabled": self.active_strategy == STRICT_SINGLE_CASH_GATE,
+            "as_of": None,
+            "eligible": 0,
+            "hot": 0,
+            "base": 0,
+            "history_fetch_failures": 0,
+        }
         self._scan_status: dict[str, Any] = {
             "running": False,
             "stage": "idle",
@@ -154,12 +211,9 @@ class DashboardApplication:
             "finished_at": None,
             "error": None,
         }
+        self._rescan_after_current = False
         self._shutdown = threading.Event()
-        threading.Thread(
-            target=self._refresh_market_regime,
-            name="a500-regime-bootstrap",
-            daemon=True,
-        ).start()
+        self._background_checks.launch("市场状态", self._checked_market_regime, interval=900.)
         self._scheduler = threading.Thread(
             target=self._scheduler_loop, name="paper-auto-scheduler", daemon=True
         )
@@ -175,6 +229,7 @@ class DashboardApplication:
             else "未知策略"
         )
         latest_scan["stale_strategy"] = last_scan_strategy != self.active_strategy
+        latest_scan["stale_permissions"] = not self._last_scan_permissions_match()
         base_state = self.broker.dashboard_state()
         symbols = {
             str(item.get("symbol") or "")
@@ -208,9 +263,19 @@ class DashboardApplication:
 
         state = self.broker.dashboard_state()
         self._enrich_live_state(state, latest_scan, quotes, quote_error)
+        feed_status = getattr(getattr(self.analysis_service, "provider", None), "status", None)
+        if callable(feed_status):
+            state["data_feeds"] = feed_status()
         automatic_mode = self.active_strategy == STRICT_SINGLE_CASH_GATE
         with self._status_lock:
             state["scan_status"] = dict(self._scan_status)
+            state["scan_status"]["background_checks"] = self._background_checks.snapshot()
+            size = int(latest_scan.get("universe_size") or 0)
+            if (size and int(latest_scan.get("analyzed") or 0)/size < .95
+                    and not state["scan_status"].get("running")
+                    and state["scan_status"].get("stage") in {"idle", "waiting", "complete", "partial"}):
+                state["scan_status"].update(stage="data_error",
+                    message="上一次扫描行情覆盖不足95%，等待自动重试；旧榜单不能同步为新买单")
             state["market_regime"] = dict(self._regime_state)
             state["strategy_environment"] = dict(self._strategy_environment)
             recommendation = _portfolio_recommendation(
@@ -275,6 +340,27 @@ class DashboardApplication:
             "reports_dir": self.config.reports_dir,
             "strategy_name": active_display_label,
             "strategy_key": self.active_strategy,
+            "strategy_version": (
+                "strict_single_cash_gate_405+dual_guard+fast_fade+"
+                "new_board_q25_main30_delta0+activity_peer_sizing_175_160_200_bull110+"
+                "volume_surge_b20_r7_x175_n1_size175_trend_small+"
+                "small_volume_stagnation_tp_b20_x150_gain8+"
+                "pa_priority_trend_fast+trend_profit_trail_a25_g15"
+            ),
+            "entry_selection_policy": {
+                "order": [
+                    "market_router",
+                    "technical_gate",
+                    "price_action_priority_for_trend_and_fast",
+                    "position_overlays",
+                ],
+                "plain_language": "市场先选唯一子策略，原技术条件决定能不能买；趋势回调和快速突破再按走势结构质量排先后，活跃与倍量最后只调整买入份额",
+                "score_policy": "不放宽冻结技术门槛；价格行为只重排已合格候选，涨停活跃度与倍量仍不重复混入技术分",
+                "trend_raw_score": {
+                    "strong_bull_min": int(self.config.market_scan.min_raw_trade_score),
+                    "sideways_min": int(self.config.market_regime.sideways_trend_min_raw_score),
+                },
+            },
             "execution_strategy_key": self.execution_strategy,
             "execution_strategy_label": (
                 _portfolio_route_status_label(self._portfolio_route)
@@ -297,6 +383,91 @@ class DashboardApplication:
                 "activation": self.config.paper_trading.ma_trailing_activation,
                 "replace_tp2": self.config.paper_trading.ma_trailing_replace_tp2,
             },
+            "new_board_overlay": {
+                "enabled_by_permission": bool(
+                    state["settings"].get("chinext_enabled")
+                    or state["settings"].get("star_market_enabled")
+                ),
+                "strategy": TREND,
+                "position_scale": NEW_BOARD_TREND_POSITION_SCALE,
+                "effective_risk_cap_pct": round(
+                    float(state["settings"].get("risk_per_trade_pct") or 0)
+                    * NEW_BOARD_TREND_POSITION_SCALE
+                    * 100,
+                    4,
+                ),
+                "effective_position_cap_pct": round(
+                    float(state["settings"].get("max_position_pct") or 0)
+                    * NEW_BOARD_TREND_POSITION_SCALE
+                    * 100,
+                    4,
+                ),
+            },
+            "activity_position_overlay": {
+                "enabled": automatic_mode,
+                "main_board_only": False,
+                "small_cap_unchanged": False,
+                "base_multiplier": ACTIVITY_BASE_MULTIPLIER,
+                "hot_multiplier": ACTIVITY_HOT_MULTIPLIER,
+                "peer_confirmed_multiplier": ACTIVITY_PEER_CONFIRMED_MULTIPLIER,
+                "strong_bull_multiplier": ACTIVITY_STRONG_BULL_MULTIPLIER,
+                "annual_limit_ups": ACTIVITY_ANNUAL_LIMIT_UPS,
+                "recent_limit_ups": ACTIVITY_RECENT_LIMIT_UPS,
+                "heat_top_n": ACTIVITY_HEAT_TOP_N,
+                "volume_surge": {
+                    "targets": [TREND, SMALL_REVERSAL],
+                    "baseline_days": VOLUME_SURGE_BASELINE_DAYS,
+                    "recent_days": VOLUME_SURGE_RECENT_DAYS,
+                    "multiple": VOLUME_SURGE_MULTIPLE,
+                    "minimum_days": VOLUME_SURGE_MINIMUM_DAYS,
+                    "sizing_multiplier": VOLUME_SURGE_SIZING_MULTIPLIER,
+                    "combined_max_multiplier": COMBINED_SIZING_MAX_MULTIPLIER,
+                },
+                "latest": dict(
+                    getattr(
+                        self,
+                        "_last_activity_overlay_summary",
+                        {
+                            "enabled": False,
+                            "as_of": None,
+                            "eligible": 0,
+                            "hot": 0,
+                            "base": 0,
+                            "history_fetch_failures": 0,
+                        },
+                    )
+                ),
+            },
+            "volume_stagnation_take_profit": {
+                "enabled": True,
+                "strategy": SMALL_REVERSAL,
+                "plain_language": "小市值反转已有8%浮盈后，若成交明显放大但价格涨不动，收盘确认并在下一交易日开盘止盈",
+                "baseline_days": VOLUME_STAGNATION_BASELINE_DAYS,
+                "volume_multiple": VOLUME_STAGNATION_MULTIPLE,
+                "minimum_gain_pct": VOLUME_STAGNATION_MIN_GAIN_PCT,
+                "daily_return_range_pct": [
+                    VOLUME_STAGNATION_MIN_RETURN_PCT,
+                    VOLUME_STAGNATION_MAX_RETURN_PCT,
+                ],
+                "minimum_high_return_pct": VOLUME_STAGNATION_MIN_HIGH_RETURN_PCT,
+                "maximum_close_location": VOLUME_STAGNATION_MAX_CLOSE_LOCATION,
+                "execution": "T日收盘确认，T+1连续竞价首个有效价格卖出全部持仓",
+                "latest": _json_object(
+                    self.broker.get_metadata("volume_stagnation_last_scan")
+                ),
+            },
+            "trend_profit_trail": {
+                "enabled": True,
+                "strategy": TREND,
+                "activate_pct": TREND_PROFIT_TRAIL_ACTIVATE_PCT,
+                "giveback_pct": TREND_PROFIT_TRAIL_GIVEBACK_PCT,
+                "floor": "不低于持仓成本",
+                "plain_language": "趋势仓浮盈达到25%后，按此前最高价回落15%设置保护价",
+                "execution": "T日收盘更新保护价，T+1连续竞价触发；当日新买不使用当日最高价",
+                "latest": _json_object(
+                    self.broker.get_metadata("trend_profit_trail_last_scan")
+                ),
+            },
         }
         state["capabilities"] = {
             "deferred_order_matching": True,
@@ -305,6 +476,89 @@ class DashboardApplication:
             "t1_submit_validation": True,
         }
         return state
+
+    def update_settings(self, values: dict[str, Any]) -> dict[str, Any]:
+        """Save settings and keep the scan universe consistent with permissions."""
+
+        before = self.broker.get_settings()
+        updated = self.broker.update_settings(values)
+        changed_boards = [
+            key
+            for key in ("chinext_enabled", "star_market_enabled")
+            if key in values and bool(before.get(key)) != bool(updated.get(key))
+        ]
+        response = dict(updated)
+        response.update(
+            board_permissions_changed=changed_boards,
+            scan_started=False,
+            scan_queued=False,
+        )
+        if not changed_boards:
+            return response
+
+        snapshot = self._board_permission_snapshot(updated)
+        self.broker.set_metadata(
+            "scan_board_permissions_stale",
+            json.dumps(snapshot, ensure_ascii=False, sort_keys=True),
+        )
+        with self._status_lock:
+            running = bool(self._scan_status["running"])
+            if running:
+                self._rescan_after_current = True
+        if running:
+            response["scan_queued"] = True
+            self._set_status(
+                "permission_changed",
+                "板块权限已保存；当前扫描完成后将按新股票池自动重扫",
+            )
+            return response
+
+        account = self.broker.dashboard_state()["account"]
+        started = self.start_scan(
+            import_signals=bool(account["auto_enabled"]),
+            force_recalculate=True,
+            trigger="board_permission_changed",
+        )
+        response["scan_started"] = started
+        if not started:
+            with self._status_lock:
+                self._rescan_after_current = True
+            response["scan_queued"] = True
+        return response
+
+    @staticmethod
+    def _board_permission_snapshot(settings: dict[str, Any]) -> dict[str, bool]:
+        return {
+            "chinext_enabled": bool(settings.get("chinext_enabled")),
+            "star_market_enabled": bool(settings.get("star_market_enabled")),
+        }
+
+    def _last_scan_permissions_match(self) -> bool:
+        raw = self.broker.get_metadata("last_scan_board_permissions")
+        if not raw:
+            return False
+        try:
+            saved = json.loads(raw)
+        except json.JSONDecodeError:
+            return False
+        return saved == self._board_permission_snapshot(self.broker.get_settings())
+
+    def _restart_queued_permission_scan(self) -> bool:
+        with self._status_lock:
+            queued = self._rescan_after_current
+            self._rescan_after_current = False
+        if not queued:
+            return False
+        account = self.broker.dashboard_state()["account"]
+        started = self.start_scan(
+            import_signals=bool(account["auto_enabled"]),
+            force_recalculate=True,
+            trigger="queued_board_permission_changed",
+        )
+        if not started:
+            with self._status_lock:
+                self._rescan_after_current = True
+        return started
 
     def set_active_strategy(self, key: str) -> dict[str, Any]:
         if key not in SELECTABLE_STRATEGIES:
@@ -409,9 +663,19 @@ class DashboardApplication:
         return True
 
     def sync_latest_signals(self) -> list[dict[str, Any]]:
+        with self._status_lock:
+            if self._scan_status.get("running") or self._scan_status.get("stage") in {"data_error", "error"}:
+                raise PaperTradingError("本轮扫描未完成或行情不完整，请等待扫描恢复后再同步挂单")
         latest = self._load_latest_scan()
+        size = int(latest.get("universe_size") or 0)
+        if size and int(latest.get("analyzed") or 0)/size < .95:
+            raise PaperTradingError("保存的榜单行情覆盖不足95%，请完成一次有效扫描后再同步挂单")
+        if self.config.market_regime.enabled and not self._regime_state.get("available"):
+            raise PaperTradingError("A500市场状态暂不可用，暂不从榜单创建新买单")
         if self.broker.get_metadata("last_scan_strategy_key") != self.active_strategy:
             raise PaperTradingError("最新榜单属于旧策略，请先按当前策略重新扫描")
+        if not self._last_scan_permissions_match():
+            raise PaperTradingError("板块权限已经变化，最新榜单正在按新股票池重算")
         return self.broker.sync_signals(
             self._regime_adjusted_opportunities(latest.get("opportunities") or [])
         )
@@ -568,19 +832,28 @@ class DashboardApplication:
             "complete": requested == received if requested else True,
             "requested": requested,
             "received": received,
-            "source": "东方财富 Level-1 秒级快照",
-            "source_code": "eastmoney-realtime",
+            "source": " / ".join(sorted({
+                {"tencent-realtime": "腾讯行情快照", "eastmoney-realtime": "东方财富行情快照"}.get(q.source, q.source)
+                for q in quotes.values()
+            })) or "腾讯主用 / 东方财富备用",
+            "source_code": ",".join(sorted({q.source for q in quotes.values()})) or "multi-source",
             "received_at": received_at,
             "latest_trade_time": latest_trade,
             "market_status": current_status,
             "error": quote_error or self.realtime_provider.last_error,
         }
 
-        # Add a non-persistent live endpoint to both equity charts. Historical
-        # equity snapshots remain event-based and the database is not spammed
-        # every three seconds.
+        # Add a non-persistent endpoint only during continuous trading.  The
+        # scheduler persists one real point per minute; outside market hours
+        # the chart must remain stationary instead of moving with quote-cache
+        # refresh timestamps.
         account = state["account"]
-        if received_at and state["equity_curve"]:
+        if (
+            received_at
+            and state["equity_curve"]
+            and order_matching_session_open(datetime.now())
+            and _has_fresh_session_quote(quotes, datetime.now())
+        ):
             state["equity_curve"].append(
                 {
                     "recorded_at": received_at,
@@ -613,20 +886,55 @@ class DashboardApplication:
                 "market_state",
                 "正在强制计算A500市场状态和本轮应运行的策略",
             )
-            self._refresh_market_regime()
+            self._checked_market_regime()
             self._set_status(
                 "positions",
                 "只更新信号与挂单；成交必须等待连续竞价时段的实时价格",
             )
 
-            self._set_status("scanning", "正在扫描全部符合条件的沪深主板股票")
+            board_permissions = self.broker.get_settings()
+            board_names = ["沪深主板"]
+            if board_permissions.get("chinext_enabled"):
+                board_names.append("创业板")
+            if board_permissions.get("star_market_enabled"):
+                board_names.append("科创板")
+            self._set_status(
+                "scanning", f"正在扫描全部符合条件的{'、'.join(board_names)}股票"
+            )
             result = self.scanner.scan(
                 timeframe=self.config.market_scan.timeframe,
                 top_n=self.config.market_scan.top_n,
                 workers=self.config.market_scan.workers,
+                include_chinext=bool(board_permissions.get("chinext_enabled")),
+                include_star_market=bool(
+                    board_permissions.get("star_market_enabled")
+                ),
+                main_board_first=self.active_strategy == STRICT_SINGLE_CASH_GATE,
+                priority_strategy=self.execution_strategy,
                 progress=False,
             )
+            scanned_permissions = self._board_permission_snapshot(board_permissions)
+            current_permissions = self._board_permission_snapshot(
+                self.broker.get_settings()
+            )
+            if scanned_permissions != current_permissions:
+                with self._status_lock:
+                    self._rescan_after_current = True
+                    self._scan_status.update(
+                        running=False,
+                        stage="permission_changed",
+                        message="扫描期间板块权限发生变化，正在按新股票池重新扫描",
+                        finished_at=_now(),
+                        error=None,
+                    )
+                self._restart_queued_permission_scan()
+                return
+            # Incomplete breadth must not switch strategies, advance counters,
+            # cancel existing orders or produce new automatic buys.
+            self._validate_scan_data(result)
             expired_auto_orders = 0
+            stagnation_exit_orders: list[dict[str, Any]] = []
+            trend_trail_orders: list[dict[str, Any]] = []
             if result.bar_time:
                 # The daily scan is the market-wide lifecycle checkpoint.  An
                 # automatic signal made from T close is valid through the next
@@ -670,11 +978,16 @@ class DashboardApplication:
                             result,
                             top_n=self.config.market_scan.top_n,
                             workers=self.config.market_scan.workers,
+                            main_board_first=True,
+                            priority_strategy=target_route,
                         )
             elif self.active_strategy in {SMALL_REVERSAL, CROWDING}:
                 result = self._portfolio_level_result(result, self.active_strategy)
             adjusted_opportunities = self._regime_adjusted_opportunities(
                 [item.to_dict() for item in result.opportunities]
+            )
+            adjusted_opportunities = self._activity_adjusted_opportunities(
+                adjusted_opportunities
             )
             allowed_symbols = {
                 str((item.get("analysis") or {}).get("symbol") or "")
@@ -694,8 +1007,28 @@ class DashboardApplication:
                     str(self._portfolio_route.get("route") or CASH),
                     allowed_symbols=allowed_symbols,
                 )
+            if result.bar_time:
+                trend_trail_orders = self.broker.refresh_trend_profit_trails(
+                    {
+                        str(symbol): tuple(fetched.bars)
+                        for symbol, fetched in self.scanner.last_fetches.items()
+                    }
+                )
+                stagnation_exit_orders = (
+                    self.broker.queue_small_cap_volume_stagnation_exits(
+                        {
+                            str(symbol): tuple(fetched.bars)
+                            for symbol, fetched in self.scanner.last_fetches.items()
+                        }
+                    )
+                )
             write_market_scan_report(result, self.config.reports_dir)
             self.broker.set_metadata("last_scan_strategy_key", self.active_strategy)
+            self.broker.set_metadata(
+                "last_scan_board_permissions",
+                json.dumps(scanned_permissions, ensure_ascii=False, sort_keys=True),
+            )
+            self.broker.delete_metadata("scan_board_permissions_stale")
             auto = self.broker.dashboard_state()["account"]["auto_enabled"]
             should_import = auto if import_signals is None else import_signals
             created = []
@@ -716,11 +1049,7 @@ class DashboardApplication:
             )
             if should_import and route_ready and can_import_after_change:
                 self._set_status("orders", "正在按风控参数创建模拟条件单")
-                created = self.broker.sync_signals(
-                    self._regime_adjusted_opportunities(
-                        [item.to_dict() for item in result.opportunities]
-                    )
-                )
+                created = self.broker.sync_signals(adjusted_opportunities)
             if result.bar_time:
                 self.broker.set_metadata("last_auto_scan_bar", result.bar_time.isoformat())
             if schedule_key:
@@ -731,17 +1060,30 @@ class DashboardApplication:
                 else (_strategy_spec(self.active_strategy) or STRATEGY_SPECS[TREND]).label
             )
             with self._status_lock:
+                self._scan_failures = 0
+                self._scan_retry_at = 0.
                 self._scan_status.update(
                     running=False,
-                    stage="complete",
+                    stage="partial" if result.error_count else "complete",
                     message=(
                         f"扫描完成：{result.analyzed}/{result.universe_size}只成功，"
                         f"市场状态为{self._regime_state.get('public_label') or '待确认'}，"
                         f"本轮运行{decision_label}；Top {len(result.opportunities)}，"
                         f"新增模拟挂单 {len(created)} 笔"
+                        + (f"；{result.error_count}只未分析成功，榜单仅基于本轮有效数据" if result.error_count else "")
                         + (
                             f"；已清理过期自动挂单 {expired_auto_orders} 笔"
                             if expired_auto_orders
+                            else ""
+                        )
+                        + (
+                            f"；更新趋势盈利保护单 {len(trend_trail_orders)} 笔"
+                            if trend_trail_orders
+                            else ""
+                        )
+                        + (
+                            f"；新增小市值放量滞涨止盈单 {len(stagnation_exit_orders)} 笔"
+                            if stagnation_exit_orders
                             else ""
                         )
                         + (
@@ -763,20 +1105,54 @@ class DashboardApplication:
                     finished_at=_now(),
                     error=None,
                 )
+            self._restart_queued_permission_scan()
         except Exception as exc:  # noqa: BLE001
             if schedule_key:
                 self.broker.delete_metadata(schedule_key)
             with self._status_lock:
+                self._scan_failures = getattr(self, "_scan_failures", 0)+1
+                retry_seconds = min(300., 30.*2**min(self._scan_failures-1, 4))
+                self._scan_retry_at = time.monotonic()+retry_seconds
                 self._scan_status.update(
                     running=False,
-                    stage="error",
-                    message=f"扫描失败：{exc}",
+                    stage="data_error" if isinstance(exc, DataError) else "error",
+                    message=f"扫描未完成：{readable_error(exc)}；自动检查将在约{int(retry_seconds)}秒后重试",
                     finished_at=_now(),
                     error=str(exc),
                 )
             traceback.print_exc()
+            self._restart_queued_permission_scan()
+
+    def _validate_scan_data(self, result: MarketScanResult) -> None:
+        if not result.bar_time or result.analyzed == 0:
+            raise DataError("未取得可用日K，本轮不更新策略、不创建新买单")
+        if result.analyzed/max(1, result.universe_size) < .95:
+            raise DataError(
+                f"行情不完整：仅取得{result.analyzed}/{result.universe_size}只股票数据（不足95%）；"
+                "本轮不更新策略、不创建新买单，保留已有卖出与保护单"
+            )
+        fetches = getattr(getattr(self, "scanner", None), "last_fetches", {})
+        if fetches:
+            aligned = sum(bool(item.bars) and item.bars[-1].time.date() == result.bar_time.date()
+                          for item in fetches.values())
+            if aligned/max(1, result.universe_size) < .95:
+                raise DataError("同一收盘日期的股票数据不足95%，不混用旧日K推进策略")
+        if self.config.market_regime.enabled:
+            state = self._regime_state
+            if not state.get("available") or str(state.get("date") or "")[:10] != result.bar_time.date().isoformat():
+                raise DataError("A500与股票池的已收盘日期不一致，本轮不更新策略、不创建新买单")
+
+    def _checked_market_regime(self) -> bool:
+        state = self._refresh_market_regime()
+        if self.config.market_regime.enabled and not state.get("available"):
+            raise DataError(str(state.get("reason") or "A500行情暂不可用"))
+        return True
 
     def _refresh_market_regime(self) -> dict[str, Any]:
+        with self._regime_fetch_lock:
+            return self._refresh_market_regime_unlocked()
+
+    def _refresh_market_regime_unlocked(self) -> dict[str, Any]:
         settings = self.config.market_regime
         if not settings.enabled:
             state = unknown_state(settings.proxy, "A500慢速市场状态控制未启用")
@@ -802,6 +1178,7 @@ class DashboardApplication:
                     "fast_rise": False,
                     "range_rotation": False,
                 }
+            self._sync_automatic_trend_entry_gate(state)
             return state
         try:
             fetched = self.analysis_service.provider.fetch(
@@ -846,7 +1223,43 @@ class DashboardApplication:
             self._regime_state = state
             self._regime_refreshed_at = refreshed_at
             self._strategy_environment = strategy_environment
+        self._sync_automatic_trend_entry_gate(state)
         return state
+
+    def _sync_automatic_trend_entry_gate(
+        self, state: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Make the displayed A500 trend-entry gate executable and persistent."""
+
+        enabled = bool(self.config.market_regime.enabled)
+        if enabled and (state.get("available") is False or state.get("state") == "unknown"):
+            # Missing data is not permission to unlock a previously blocked gate.
+            return self.broker.get_auto_entry_gate(TREND)
+        internal_state = str(state.get("state") or "unknown")
+        ma20_blocked = bool(state.get("entry_ma_blocked"))
+        blocked = bool(
+            enabled
+            and (
+                ma20_blocked
+                or internal_state in {"systemic_bear", "transition"}
+            )
+        )
+        if ma20_blocked:
+            reason = "A500前收低于MA20，禁止趋势策略自动新仓"
+        elif internal_state == "systemic_bear":
+            reason = "A500慢速系统性熊市，禁止趋势策略自动新仓"
+        elif internal_state == "transition":
+            reason = "A500处于熊市恢复缓冲期，趋势策略自动新仓暂缓"
+        elif not enabled:
+            reason = "A500市场状态控制已关闭，趋势自动新仓门不生效"
+        else:
+            reason = "A500趋势自动新仓风险门允许"
+        return self.broker.set_auto_entry_gate(
+            TREND,
+            blocked=blocked,
+            reason=reason,
+            evaluated_at=str(state.get("refreshed_at") or _now()),
+        )
 
     def _regime_adjusted_opportunities(
         self, opportunities: list[dict[str, Any]]
@@ -858,13 +1271,30 @@ class DashboardApplication:
             route = str(self._portfolio_route.get("route") or CASH)
             if route == CASH:
                 return []
+            if route == TREND and bool(state.get("entry_ma_blocked")):
+                return []
             routed: list[dict[str, Any]] = []
+            settings = self.broker.get_settings()
+            new_board_overlay_enabled = bool(
+                route == TREND
+                and (
+                    settings.get("chinext_enabled")
+                    or settings.get("star_market_enabled")
+                )
+                and new_board_trend_overlay_allowed(self._portfolio_cross)
+            )
             for opportunity in opportunities:
                 primary = (opportunity.get("analysis") or {}).get("primary") or {}
                 if str(primary.get("strategy") or "") != route:
                     continue
+                symbol = str((opportunity.get("analysis") or {}).get("symbol") or "")
+                is_new_board = symbol.startswith(("300", "301", "688", "689"))
+                if is_new_board and not new_board_overlay_enabled:
+                    continue
                 enriched = dict(opportunity)
-                enriched["_position_scale"] = 1.0
+                enriched["_position_scale"] = (
+                    NEW_BOARD_TREND_POSITION_SCALE if is_new_board else 1.0
+                )
                 enriched["_market_regime_reason"] = str(
                     self._portfolio_route.get("reason") or "严格单策略路由放行"
                 )
@@ -923,6 +1353,222 @@ class DashboardApplication:
             output.append(enriched)
         return output
 
+    def _activity_adjusted_opportunities(
+        self, opportunities: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Apply the validated activity/peer/state sizing overlay to automatic orders.
+
+        The scanner's latest *closed* daily bar is the signal date.  Any order
+        produced here can only fill in a later session, preserving the T-1
+        execution rule.  Activity never changes the frozen technical ranking.
+        """
+
+        if self.active_strategy != STRICT_SINGLE_CASH_GATE or not opportunities:
+            return opportunities
+        activity_supported = {TREND, RANGE_ROTATION, FAST_BREAKOUT, CROWDING}
+        volume_supported = {TREND, SMALL_REVERSAL}
+        supported = activity_supported | volume_supported
+        eligible_symbols: list[str] = []
+        activity_symbols: set[str] = set()
+        signal_dates = []
+        for opportunity in opportunities:
+            analysis = opportunity.get("analysis") or {}
+            primary = analysis.get("primary") or {}
+            symbol = str(analysis.get("symbol") or "")
+            strategy = str(primary.get("strategy") or "")
+            if strategy not in supported:
+                continue
+            eligible_symbols.append(symbol)
+            if strategy in activity_supported:
+                activity_symbols.add(symbol)
+            raw_time = str(analysis.get("bar_time") or "")
+            try:
+                signal_dates.append(datetime.fromisoformat(raw_time).date())
+            except ValueError:
+                continue
+        if not eligible_symbols:
+            return opportunities
+        as_of = max(signal_dates) if signal_dates else None
+        scan_universe = self.scanner.last_universe
+        scan_fetches = self.scanner.last_fetches
+        working_fetches = dict(scan_fetches)
+        overlays = compute_activity_overlays(
+            scan_universe,
+            working_fetches,
+            as_of=as_of,
+        )
+
+        # A market-wide scan normally holds 180 bars.  Six observed limit-ups
+        # already prove the annual condition; fetch older history only for the
+        # few candidates where the missing 72 days could alter the 2-of-3 vote.
+        history_failures = 0
+        cache_date = as_of.isoformat() if as_of else "latest"
+        activity_history_cache = getattr(self, "_activity_history_cache", {})
+        self._activity_history_cache = {
+            key: value
+            for key, value in activity_history_cache.items()
+            if key[1] == cache_date
+        }
+        provider_fetch = getattr(self.analysis_service.provider, "fetch", None)
+        for symbol in eligible_symbols:
+            overlay = overlays.get(symbol)
+            if (
+                symbol not in activity_symbols
+                or overlay is None
+                or not needs_extended_annual_history(overlay)
+            ):
+                continue
+            cache_key = (symbol, cache_date)
+            extended = self._activity_history_cache.get(cache_key)
+            if extended is None and provider_fetch is not None:
+                try:
+                    extended = provider_fetch(
+                        symbol,
+                        "1d",
+                        bars=270,
+                        adjust=self.config.adjust,
+                        closed_only=True,
+                    )
+                    self._activity_history_cache[cache_key] = extended
+                except Exception:  # noqa: BLE001 - base sizing remains safe fallback
+                    history_failures += 1
+            if extended is not None:
+                working_fetches[symbol] = extended
+        if len(working_fetches) != len(scan_fetches) or any(
+            working_fetches.get(symbol) is not scan_fetches.get(symbol)
+            for symbol in eligible_symbols
+        ):
+            overlays = compute_activity_overlays(
+                scan_universe,
+                working_fetches,
+                as_of=as_of,
+            )
+
+        peer_strength = compute_peer_strength(
+            working_fetches,
+            sorted(activity_symbols),
+            as_of=as_of,
+        )
+        strong_bull = bool(self._portfolio_router.snapshot().get("bull_latched"))
+
+        adjusted: list[dict[str, Any]] = []
+        hot_count = 0
+        base_count = 0
+        confirmed_count = 0
+        volume_eligible_count = 0
+        volume_surge_count = 0
+        for opportunity in opportunities:
+            analysis = opportunity.get("analysis") or {}
+            primary = analysis.get("primary") or {}
+            symbol = str(analysis.get("symbol") or "")
+            strategy = str(primary.get("strategy") or "")
+            if strategy not in supported:
+                adjusted.append(opportunity)
+                continue
+            overlay = overlays.get(symbol)
+            peer = peer_strength.get(symbol)
+            enriched = dict(opportunity)
+            if strategy in activity_supported and overlay is None:
+                multiplier = ACTIVITY_BASE_MULTIPLIER
+                peer_confirmed = False
+                label = "普通提仓（活跃数据不足）"
+                overlay_payload: dict[str, Any] = {
+                    "symbol": symbol,
+                    "as_of": cache_date,
+                    "hot": False,
+                    "peer_confirmed": False,
+                    "volume_surge": False,
+                }
+                base_count += 1
+            elif strategy in activity_supported:
+                assert overlay is not None
+                peer_confirmed = bool(overlay.hot and peer and peer.confirmed)
+                multiplier = (
+                    ACTIVITY_PEER_CONFIRMED_MULTIPLIER
+                    if peer_confirmed
+                    else overlay.sizing_multiplier
+                )
+                label = (
+                    "活跃且同群走强"
+                    if peer_confirmed
+                    else ("活跃但同群未确认" if overlay.hot else "普通技术信号")
+                )
+                overlay_payload = overlay.to_dict()
+                overlay_payload.update(
+                    {
+                        "peer_confirmed": peer_confirmed,
+                        "peer_count": peer.peer_count if peer else 0,
+                        "peer_median_return20_pct": (
+                            peer.median_return20_pct if peer else None
+                        ),
+                        "peer_breadth": peer.breadth_above_ma20 if peer else None,
+                    }
+                )
+                if overlay.hot:
+                    hot_count += 1
+                else:
+                    base_count += 1
+                if peer_confirmed:
+                    confirmed_count += 1
+            else:
+                multiplier = 1.0
+                peer_confirmed = False
+                label = "小市值原仓位"
+                overlay_payload = (
+                    overlay.to_dict()
+                    if overlay is not None
+                    else {
+                        "symbol": symbol,
+                        "as_of": cache_date,
+                        "hot": False,
+                        "volume_surge": False,
+                    }
+                )
+
+            if strategy in activity_supported and strong_bull:
+                multiplier *= ACTIVITY_STRONG_BULL_MULTIPLIER
+                label += "＋强牛"
+            volume_surge = bool(
+                strategy in volume_supported
+                and overlay is not None
+                and overlay.volume_surge
+            )
+            if strategy in volume_supported:
+                volume_eligible_count += 1
+            if volume_surge:
+                multiplier *= VOLUME_SURGE_SIZING_MULTIPLIER
+                label += "＋倍量异动"
+                volume_surge_count += 1
+            multiplier = min(COMBINED_SIZING_MAX_MULTIPLIER, multiplier)
+            overlay_payload.update(
+                {
+                    "label": label,
+                    "sizing_multiplier": multiplier,
+                    "peer_confirmed": peer_confirmed,
+                    "strong_bull_boosted": bool(
+                        strategy in activity_supported and strong_bull
+                    ),
+                    "volume_surge": volume_surge,
+                    "volume_sizing_applied": volume_surge,
+                }
+            )
+            enriched["_sizing_multiplier"] = multiplier
+            enriched["_activity_overlay"] = overlay_payload
+            adjusted.append(enriched)
+        self._last_activity_overlay_summary = {
+            "enabled": True,
+            "as_of": cache_date,
+            "eligible": hot_count + base_count,
+            "hot": hot_count,
+            "base": base_count,
+            "peer_confirmed": confirmed_count,
+            "strong_bull": strong_bull,
+            "volume_eligible": volume_eligible_count,
+            "volume_surge": volume_surge_count,
+            "history_fetch_failures": history_failures,
+        }
+        return adjusted
+
     def _update_portfolio_route(self, *, force: bool = False) -> dict[str, Any]:
         router_state = self._portfolio_router.snapshot()
         if int(router_state.get("history_state_version") or 0) < ROUTER_HISTORY_STATE_VERSION:
@@ -931,10 +1577,13 @@ class DashboardApplication:
             self.scanner.last_universe,
             self.scanner.last_fetches,
         )
+        self._portfolio_cross = cross
+        main_universe, main_fetches = self._main_board_scan_inputs()
+        router_cross = compute_cross_section_metrics(main_universe, main_fetches)
         self._portfolio_route = self._portfolio_router.evaluate(
             self._a500_bars,
             self._regime_state,
-            cross,
+            router_cross,
             force=force,
         )
         self.broker.set_metadata(
@@ -945,8 +1594,8 @@ class DashboardApplication:
         targets = (
             select_portfolio_symbols(
                 route,
-                self.scanner.last_universe,
-                self.scanner.last_fetches,
+                main_universe,
+                main_fetches,
             )
             if route in {SMALL_REVERSAL, CROWDING}
             else []
@@ -955,6 +1604,23 @@ class DashboardApplication:
             "strict_target_symbols", json.dumps(targets, ensure_ascii=False)
         )
         return self._portfolio_route
+
+    def _main_board_scan_inputs(self):
+        main_universe = tuple(
+            item
+            for item in self.scanner.last_universe
+            if is_main_board_symbol(str(getattr(item, "symbol", "")))
+        )
+        if not main_universe:
+            # Small dummy providers in tests and diagnostics may not expose a
+            # symbol attribute. Falling back preserves their compatibility.
+            return self.scanner.last_universe, self.scanner.last_fetches
+        main_symbols = {item.symbol for item in main_universe}
+        return main_universe, {
+            symbol: fetched
+            for symbol, fetched in self.scanner.last_fetches.items()
+            if symbol in main_symbols
+        }
 
     def _bootstrap_portfolio_router_history(self) -> bool:
         """Rebuild live confirmation counters from recent closed trading dates.
@@ -988,9 +1654,10 @@ class DashboardApplication:
         for index in range(start_index, len(bars)):
             replay_bars = bars[: index + 1]
             replay_date = replay_bars[-1].time.date()
+            main_universe, main_fetches = self._main_board_scan_inputs()
             cross = compute_cross_section_metrics(
-                self.scanner.last_universe,
-                self.scanner.last_fetches,
+                main_universe,
+                main_fetches,
                 as_of=replay_date,
             )
             if not cross.available:
@@ -1016,8 +1683,11 @@ class DashboardApplication:
     ) -> MarketScanResult:
         selected = select_portfolio_symbols(
             strategy,
-            self.scanner.last_universe,
-            self.scanner.last_fetches,
+            *(
+                self._main_board_scan_inputs()
+                if self.active_strategy == STRICT_SINGLE_CASH_GATE
+                else (self.scanner.last_universe, self.scanner.last_fetches)
+            ),
         )
         snapshot_map = {item.symbol: item for item in self.scanner.last_universe}
         opportunities: list[RankedOpportunity] = []
@@ -1107,80 +1777,85 @@ class DashboardApplication:
             self._scan_status.update(stage=stage, message=message)
 
     def _scheduler_loop(self) -> None:
-        # A short wake-up does not trigger a full scan: the cheap probe below
-        # must first observe a new closed daily bar.
+        # Each task is single-flight. Slow daily K-lines never sit in front
+        # of live quote matching, and one failed check cannot end the others.
         while not self._shutdown.wait(30):
-            try:
-                with self._status_lock:
-                    regime_refreshed = self._regime_refreshed_at
-                if (
-                    regime_refreshed is None
-                    or (datetime.now() - regime_refreshed).total_seconds() >= 900
-                ):
-                    self._refresh_market_regime()
-                quotes = self._refresh_realtime_open_marks()
-                account = self.broker.dashboard_state()["account"]
-                now = datetime.now()
-                checkpoint = _scheduled_strategy_checkpoint(now)
-                if checkpoint is not None:
-                    checkpoint_key = (
-                        f"strategy_scan:{now.date().isoformat()}:{checkpoint}"
-                    )
-                    if self.broker.get_metadata(checkpoint_key) is None:
-                        with self._status_lock:
-                            already_running = bool(self._scan_status["running"])
-                        if already_running:
-                            # Any active full scan also force-refreshes the
-                            # market state and automatic route, so it covers
-                            # this checkpoint without launching a duplicate.
-                            self.broker.set_metadata(
-                                checkpoint_key, f"covered:{_now()}"
-                            )
-                        elif self.start_scan(
-                            import_signals=bool(account["auto_enabled"]),
-                            force_recalculate=True,
-                            trigger=checkpoint,
-                            schedule_key=checkpoint_key,
-                        ):
-                            continue
-                if order_matching_session_open(now):
-                    for symbol, quote in quotes.items():
-                        if not quote.last_trade_time:
-                            continue
-                        quote_time = datetime.fromisoformat(quote.last_trade_time)
-                        if quote_time.date() != now.date():
-                            continue
-                        self.broker.process_realtime_quote(
-                            symbol,
-                            quote.price,
-                            quoted_at=quote_time,
-                        )
-                # The daily scanner cannot execute a 14:45 rule.  Probe only
-                # current positions here and leave the full-market scan on its
-                # existing once-per-closed-daily-bar cadence.
-                self._maybe_process_ma_trailing(datetime.now())
-                if not account["auto_enabled"]:
-                    continue
-                with self._status_lock:
-                    if self._scan_status["running"]:
+            self._background_checks.launch("实时行情与挂单", self._realtime_tick)
+            self._background_checks.launch("市场状态", self._checked_market_regime, interval=900.)
+            self._background_checks.launch("日K检查", self._market_check_tick)
+            self._background_checks.launch("尾盘保护", self._trailing_check_tick)
+
+    def _trailing_check_tick(self):
+        now = datetime.now()
+        settings = self.config.paper_trading
+        if not settings.ma_trailing_enabled or now.weekday() >= 5:
+            return False
+        checkpoint = datetime.strptime(settings.ma_trailing_checkpoint, "%H:%M").time()
+        if not (checkpoint <= now.time() < datetime.strptime("15:00", "%H:%M").time()):
+            return False
+        return self._maybe_process_ma_trailing(now)
+
+    def _realtime_tick(self) -> None:
+        quotes = self._refresh_realtime_open_marks()
+        now = datetime.now()
+        failures = []
+        if order_matching_session_open(now):
+            for symbol, quote in quotes.items():
+                try:
+                    if not quote.last_trade_time:
                         continue
-                latest = self.scanner.latest_closed_bar_time(
-                    self.config.market_scan.timeframe
-                )
-                previous = self.broker.get_metadata("last_auto_scan_bar")
-                if previous is None or datetime.fromisoformat(previous) < latest:
-                    self.start_scan(
-                        import_signals=True,
-                        force_recalculate=True,
-                        trigger="new_closed_bar",
-                    )
-            except Exception as exc:  # noqa: BLE001
-                with self._status_lock:
-                    self._scan_status.update(
-                        stage="waiting",
-                        message=f"自动检查暂时失败，稍后重试：{exc}",
-                        error=str(exc),
-                    )
+                    quote_time = datetime.fromisoformat(quote.last_trade_time)
+                    if quote_time.date() != now.date():
+                        continue
+                    self.broker.process_realtime_quote(symbol, quote.price, quoted_at=quote_time)
+                except Exception as exc:  # Process the remaining symbols as well.
+                    failures.append(f"{symbol}：{readable_error(exc)}")
+            if _has_fresh_session_quote(quotes, now):
+                self.broker.record_intraday_equity(now, min_interval_seconds=60)
+        quote_error = self.realtime_provider.last_error
+        if quote_error:
+            failures.append(str(quote_error))
+        if failures:
+            raise DataError("；".join(failures))
+
+    def _market_check_tick(self) -> bool:
+        with self._status_lock:
+            if self._scan_status["running"] or time.monotonic() < self._scan_retry_at:
+                return False
+        account = self.broker.dashboard_state()["account"]
+        now = datetime.now()
+        checkpoint = _scheduled_strategy_checkpoint(now)
+        if checkpoint is not None:
+            checkpoint_key = f"strategy_scan:{now.date().isoformat()}:{checkpoint}"
+            if self.broker.get_metadata(checkpoint_key) is None:
+                # Do not mark a checkpoint covered by an unfinished/failed scan.
+                return self.start_scan(import_signals=bool(account["auto_enabled"]),
+                                       force_recalculate=True, trigger=checkpoint,
+                                       schedule_key=checkpoint_key)
+        if not account["auto_enabled"]:
+            return False
+        saved_scan = self._load_latest_scan()
+        saved_size = int(saved_scan.get("universe_size") or 0)
+        if saved_size and int(saved_scan.get("analyzed") or 0)/saved_size < .95:
+            # Older versions marked partial scans as done. Retry the same
+            # session after upgrading rather than waiting for tomorrow's bar.
+            return self.start_scan(import_signals=True, force_recalculate=True, trigger="incomplete_retry")
+        if self.config.market_regime.enabled and self.config.market_scan.timeframe == "1d":
+            with self._status_lock:
+                state = dict(self._regime_state)
+                refreshed = self._regime_refreshed_at
+            if (not state.get("available") or not state.get("date") or refreshed is None
+                    or (now-refreshed).total_seconds() > 900):
+                raise DataError("A500已收盘行情暂不可用，等待市场状态检查恢复；不会用旧日期生成新信号")
+            # The index supplies the same closed-session date. Do not poll an
+            # unrelated stock every 30s just to rediscover that unchanged date.
+            latest = datetime.fromisoformat(str(state["date"]))
+        else:
+            latest = self.scanner.latest_closed_bar_time(self.config.market_scan.timeframe)
+        previous = self.broker.get_metadata("last_auto_scan_bar")
+        if previous is None or datetime.fromisoformat(previous) < latest:
+            self.start_scan(import_signals=True, force_recalculate=True, trigger="new_closed_bar")
+        return True
 
     def _refresh_realtime_open_marks(self) -> dict[str, RealtimeQuote]:
         symbols = self.broker.open_symbols()
@@ -1209,6 +1884,7 @@ class DashboardApplication:
             return []
 
         results: list[dict[str, Any]] = []
+        failures = []
         trading_date = now.date()
         for symbol in self.broker.open_symbols():
             metadata_key = f"ma_trailing:{symbol}:{trading_date.isoformat()}"
@@ -1233,6 +1909,7 @@ class DashboardApplication:
                 if not matches:
                     # Do not create the idempotency marker: the feed can lag a
                     # minute or two and the scheduler should retry.
+                    failures.append(f"{symbol}的{settings.ma_trailing_checkpoint}分钟K线尚未到达")
                     continue
                 checkpoint_bar = replace(matches[-1], closed=True)
                 day_bars = [
@@ -1259,7 +1936,9 @@ class DashboardApplication:
                 )
                 results.append(result)
             except Exception as exc:  # noqa: BLE001
-                self._set_status("ma_trailing", f"{symbol} 盘尾MA检查失败，稍后重试：{exc}")
+                failures.append(f"{symbol}：{readable_error(exc)}")
+        if failures:
+            raise DataError("尾盘保护检查未完成："+"；".join(failures[:3]))
         return results
 
     def _load_latest_scan(self) -> dict[str, Any]:
@@ -1377,7 +2056,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return
             if parsed.path == "/api/account/reset":
                 self.app.broker.reset(_optional_float(body.get("initial_cash")))
-                self._json({"reset": True})
+                self._json(
+                    {
+                        "reset": True,
+                        "account": self.app.broker.dashboard_state()["account"],
+                    }
+                )
                 return
             self._json({"error": "接口不存在"}, HTTPStatus.NOT_FOUND)
         except Exception as exc:  # noqa: BLE001
@@ -1386,7 +2070,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def do_PUT(self) -> None:  # noqa: N802
         try:
             if urlparse(self.path).path == "/api/settings":
-                self._json(self.app.broker.update_settings(self._body()))
+                self._json(self.app.update_settings(self._body()))
                 return
             self._json({"error": "接口不存在"}, HTTPStatus.NOT_FOUND)
         except Exception as exc:  # noqa: BLE001
@@ -1436,6 +2120,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 class DashboardServer(ThreadingHTTPServer):
     daemon_threads = True
+    allow_reuse_address = False
+
+    def server_bind(self) -> None:
+        # Windows may otherwise allow two processes to bind the same address
+        # with SO_REUSEADDR semantics and distribute requests between them.
+        # A trading dashboard must have exactly one state-owning backend.
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(
+                socket.SOL_SOCKET,
+                socket.SO_EXCLUSIVEADDRUSE,
+                1,
+            )
+        super().server_bind()
 
     def __init__(self, address: tuple[str, int], app: DashboardApplication) -> None:
         super().__init__(address, DashboardHandler)
@@ -1640,6 +2337,16 @@ def _portfolio_route_for_display(
     return output
 
 
+def _json_object(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 def _scheduled_strategy_checkpoint(now: datetime) -> str | None:
     if now.weekday() >= 5:
         return None
@@ -1649,6 +2356,36 @@ def _scheduled_strategy_checkpoint(now: datetime) -> str | None:
     if minute >= 15 * 60 + 10:
         return "postclose"
     return None
+
+
+def _has_fresh_session_quote(
+    quotes: dict[str, RealtimeQuote],
+    now: datetime,
+    *,
+    max_age_seconds: int = 300,
+) -> bool:
+    """Prove that today is genuinely trading before advancing the curve.
+
+    A weekday/time check alone mistakes exchange holidays for open sessions.
+    Requiring a recent exchange trade timestamp also freezes sampling during
+    provider outages instead of manufacturing flat points from stale quotes.
+    """
+
+    comparable_now = now.replace(tzinfo=None)
+    for quote in quotes.values():
+        try:
+            traded_at = datetime.fromisoformat(str(quote.last_trade_time))
+        except (TypeError, ValueError):
+            continue
+        traded_at = traded_at.replace(tzinfo=None)
+        age = (comparable_now - traded_at).total_seconds()
+        if (
+            traded_at.date() == comparable_now.date()
+            and order_matching_session_open(traded_at)
+            and 0 <= age <= max(1, int(max_age_seconds))
+        ):
+            return True
+    return False
 
 
 def _quote_overlay(quote: RealtimeQuote) -> dict[str, Any]:

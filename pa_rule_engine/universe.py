@@ -5,7 +5,7 @@ import json
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +27,9 @@ _HOSTS = (
     "7.push2.eastmoney.com",
 )
 _MAIN_BOARD_PREFIXES = ("600", "601", "603", "605", "000", "001", "002", "003")
+_CHINEXT_PREFIXES = ("300", "301")
+_STAR_MARKET_PREFIXES = ("688", "689")
+_SUPPORTED_PREFIXES = _MAIN_BOARD_PREFIXES + _CHINEXT_PREFIXES + _STAR_MARKET_PREFIXES
 
 
 @dataclass(frozen=True)
@@ -54,7 +57,7 @@ class EquitySnapshot:
 
 
 class EastMoneyUniverseProvider:
-    """Fetch a stable, code-sorted Shanghai/Shenzhen main-board snapshot."""
+    """Fetch a stable, permission-filtered Shanghai/Shenzhen A-share snapshot."""
 
     def __init__(
         self,
@@ -63,7 +66,7 @@ class EastMoneyUniverseProvider:
         attempts: int = 3,
         page_size: int = 100,
         page_workers: int = 6,
-        cache_path: str | Path = "cache/main_board_universe.json",
+        cache_path: str | Path = "cache/a_share_universe.json",
         cache_hours: float = 18.0,
     ) -> None:
         self.timeout = timeout
@@ -82,14 +85,46 @@ class EastMoneyUniverseProvider:
         exclude_new: bool = True,
         min_amount: float = 0.0,
     ) -> tuple[EquitySnapshot, ...]:
+        return self.fetch_equities(
+            include_chinext=False,
+            include_star_market=False,
+            exclude_st=exclude_st,
+            exclude_new=exclude_new,
+            min_amount=min_amount,
+        )
+
+    def fetch_equities(
+        self,
+        *,
+        include_chinext: bool = False,
+        include_star_market: bool = False,
+        exclude_st: bool = True,
+        exclude_new: bool = True,
+        min_amount: float = 0.0,
+    ) -> tuple[EquitySnapshot, ...]:
+        """Return only boards currently authorised by the paper account.
+
+        Board permissions affect new candidates and buys, never the ability to
+        see or sell an existing position.
+        """
         self.last_warning = None
         cached, fresh = self._read_cache()
-        if fresh:
+        cache_covers_permissions = (
+            (not include_chinext or any(is_chinext_symbol(x.symbol) for x in cached))
+            and (
+                not include_star_market
+                or any(is_star_market_symbol(x.symbol) for x in cached)
+            )
+        )
+        if fresh and cache_covers_permissions:
             self.last_source = "cache"
             all_items = cached
         else:
             try:
-                all_items = self._fetch_live()
+                all_items = self._fetch_live(
+                    include_chinext=include_chinext,
+                    include_star_market=include_star_market,
+                )
                 self._write_cache(all_items)
                 self.last_source = "live"
             except Exception as exc:
@@ -101,6 +136,12 @@ class EastMoneyUniverseProvider:
 
         found: dict[str, EquitySnapshot] = {}
         for item in all_items:
+            if not is_symbol_allowed(
+                item.symbol,
+                chinext_enabled=include_chinext,
+                star_market_enabled=include_star_market,
+            ):
+                continue
             upper_name = item.name.upper().replace(" ", "")
             if exclude_st and "ST" in upper_name:
                 continue
@@ -119,10 +160,18 @@ class EastMoneyUniverseProvider:
                 continue
             found[item.symbol] = item
         if not found:
-            raise DataError("未获取到符合过滤条件的沪深主板股票")
+            raise DataError("未获取到符合板块权限和过滤条件的沪深A股")
         return tuple(found[key] for key in sorted(found))
 
-    def _fetch_live(self) -> tuple[EquitySnapshot, ...]:
+    def _fetch_live(
+        self, *, include_chinext: bool, include_star_market: bool
+    ) -> tuple[EquitySnapshot, ...]:
+        markets = ["m:1+t:2", "m:0+t:6"]
+        if include_chinext:
+            markets.append("m:0+t:80")
+        if include_star_market:
+            markets.append("m:1+t:23")
+        self._active_market_filter = ",".join(markets)
         first = self._page(1)
         data = first.get("data") or {}
         total = int(data.get("total") or 0)
@@ -140,10 +189,10 @@ class EastMoneyUniverseProvider:
         found: dict[str, EquitySnapshot] = {}
         for row in rows:
             item = _parse_snapshot(row)
-            if item is not None and is_main_board_symbol(item.symbol):
+            if item is not None and item.symbol.startswith(_SUPPORTED_PREFIXES):
                 found[item.symbol] = item
         if not found:
-            raise DataError("沪深主板股票池实时响应为空")
+            raise DataError("沪深A股股票池实时响应为空")
         return tuple(found[key] for key in sorted(found))
 
     def _read_cache(self) -> tuple[tuple[EquitySnapshot, ...], bool]:
@@ -177,7 +226,7 @@ class EastMoneyUniverseProvider:
             "fltt": "2",
             "invt": "2",
             "fid": "f12",
-            "fs": "m:1+t:2,m:0+t:6",
+            "fs": getattr(self, "_active_market_filter", "m:1+t:2,m:0+t:6"),
             "fields": "f12,f14,f2,f3,f5,f6,f20,f21",
         }
         last_error: Exception | None = None
@@ -210,6 +259,55 @@ class EastMoneyUniverseProvider:
 
 def is_main_board_symbol(symbol: str) -> bool:
     return len(symbol) == 6 and symbol.isdigit() and symbol.startswith(_MAIN_BOARD_PREFIXES)
+
+
+def is_chinext_symbol(symbol: str) -> bool:
+    return len(symbol) == 6 and symbol.isdigit() and symbol.startswith(_CHINEXT_PREFIXES)
+
+
+def is_star_market_symbol(symbol: str) -> bool:
+    return len(symbol) == 6 and symbol.isdigit() and symbol.startswith(_STAR_MARKET_PREFIXES)
+
+
+def symbol_board(symbol: str) -> str | None:
+    if is_main_board_symbol(symbol):
+        return "main"
+    if is_chinext_symbol(symbol):
+        return "chinext"
+    if is_star_market_symbol(symbol):
+        return "star"
+    return None
+
+
+def is_symbol_allowed(
+    symbol: str, *, chinext_enabled: bool, star_market_enabled: bool
+) -> bool:
+    board = symbol_board(symbol)
+    return bool(
+        board == "main"
+        or (board == "chinext" and chinext_enabled)
+        or (board == "star" and star_market_enabled)
+    )
+
+
+def price_limit_filter_pct(
+    symbol: str, trading_date: date | datetime | None = None
+) -> float:
+    """Conservative non-ST price-limit filter with historical board rules."""
+    observed = (
+        trading_date.date() if isinstance(trading_date, datetime) else trading_date
+    )
+    if is_star_market_symbol(symbol):
+        return 19.5
+    if is_chinext_symbol(symbol):
+        # 创业板注册制涨跌幅从 2020-08-24 起由 10% 调整为 20%。
+        return 19.5 if observed is None or observed >= date(2020, 8, 24) else 9.7
+    return 9.7
+
+
+def minimum_buy_quantity(symbol: str) -> int:
+    """Minimum paper buy declaration size; STAR starts at 200 shares."""
+    return 200 if is_star_market_symbol(symbol) else 100
 
 
 def _diff_rows(value: Any) -> list[dict[str, Any]]:

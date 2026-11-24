@@ -58,12 +58,14 @@
     "sideways_trend_min_raw_score": 108
   },
   "paper_trading": {
-    "initial_cash": 1000000,
+    "initial_cash": 500000,
     "database_path": "data/paper_trading.db",
     "risk_per_trade_pct": 0.01,
-    "max_position_pct": 0.15,
+    "max_position_pct": 0.2,
     "max_positions": 18,
     "strict_switch_protection": true,
+    "chinext_enabled": false,
+    "star_market_enabled": false,
     "commission_rate": 0.00025,
     "min_commission": 5,
     "stamp_duty_rate": 0.0005,

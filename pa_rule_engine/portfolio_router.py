@@ -21,6 +21,9 @@ FAST = "leader_breakout_sentiment"
 ROUTED_STRATEGIES = (CROWDING, SMALL_REVERSAL, TREND, RANGE, FAST)
 ROUTER_HISTORY_STATE_VERSION = 1
 ROUTER_HISTORY_REPLAY_DAYS = 20
+NEW_BOARD_TREND_POSITION_SCALE = 0.25
+NEW_BOARD_TREND_MAIN_BREADTH_MIN = 0.30
+NEW_BOARD_TREND_BREADTH_DELTA_MIN = 0.0
 
 
 @dataclass(frozen=True)
@@ -65,6 +68,8 @@ class CrossSectionMetrics:
     dispersion_80th: float = math.nan
     crowd_raw: bool = False
     small_edge_pct: float = math.nan
+    main_sample_size: int = 0
+    main_breadth_above_ma20: float = math.nan
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -137,6 +142,16 @@ def compute_cross_section_metrics(
     large_high_cap = sum(row["cap"] for row in new_highs if row["symbol"] in top100_symbols)
     large_share = large_high_cap / new_high_cap if new_high_cap > 0 else 0.0
     breadth = sum(row["close"] > row["ma20"] for row in caps) / len(caps)
+    main_rows = [
+        row
+        for row in caps
+        if str(row["symbol"]).startswith(("000", "001", "002", "003", "600", "601", "603", "605"))
+    ]
+    main_breadth = (
+        sum(row["close"] > row["ma20"] for row in main_rows) / len(main_rows)
+        if main_rows
+        else math.nan
+    )
     total_amount = sum(max(0.0, row["amount"]) for row in caps)
     top10_amount = sum(sorted((max(0.0, row["amount"]) for row in caps), reverse=True)[:10])
     amount_share = top10_amount / total_amount if total_amount > 0 else 0.0
@@ -183,6 +198,23 @@ def compute_cross_section_metrics(
         dispersion_80th=dispersion_80th,
         crowd_raw=crowd_raw,
         small_edge_pct=small_edge,
+        main_sample_size=len(main_rows),
+        main_breadth_above_ma20=main_breadth,
+    )
+
+
+def new_board_trend_overlay_allowed(cross: CrossSectionMetrics) -> bool:
+    """T-1 breadth gate selected by development data and checked on holdout data."""
+
+    main_breadth = float(cross.main_breadth_above_ma20)
+    full_breadth = float(cross.breadth_above_ma20)
+    return bool(
+        cross.available
+        and cross.main_sample_size >= 300
+        and math.isfinite(main_breadth)
+        and math.isfinite(full_breadth)
+        and main_breadth >= NEW_BOARD_TREND_MAIN_BREADTH_MIN
+        and full_breadth - main_breadth >= NEW_BOARD_TREND_BREADTH_DELTA_MIN
     )
 
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta
 
 from pa_rule_engine.config import MarketRegimeSettings, PaperTradingSettings, config_from_dict
@@ -219,3 +220,117 @@ def test_paper_signal_quantity_scale_rounds_to_board_lot(tmp_path):
     order = broker.submit_signal(opportunity, quantity_scale=0.5)
     assert order is not None
     assert order["quantity"] == 500
+
+
+def test_broker_rechecks_persisted_auto_entry_gate_before_fill(tmp_path):
+    broker = PaperBroker(
+        PaperTradingSettings(
+            initial_cash=100_000,
+            database_path=str(tmp_path / "broker-entry-gate.db"),
+            commission_rate=0,
+            min_commission=0,
+            stamp_duty_rate=0,
+            slippage_bps=0,
+            enforce_t1=False,
+        )
+    )
+    opportunity = {
+        "analysis": {
+            "symbol": "600000",
+            "name": "测试",
+            "bar_time": "2026-08-10T15:00:00",
+            "features": {"atr14": 0.4},
+            "primary": {
+                "strategy": "trend_pullback",
+                "score": 90,
+                "plan": {
+                    "order_type": "stop",
+                    "direction": "long",
+                    "entry": 10.0,
+                    "stop": 9.0,
+                    "target1": 12.0,
+                    "target2": 14.0,
+                },
+            },
+        }
+    }
+    order = broker.submit_signal(opportunity)
+    assert order is not None
+    # Simulate a gate refresh racing with an already-created pending order.  The
+    # fill layer must still refuse it even if the cancellation layer is bypassed.
+    broker.set_metadata(
+        "auto_entry_gate:trend_pullback",
+        json.dumps(
+            {
+                "strategy": "trend_pullback",
+                "blocked": True,
+                "reason": "测试：禁止趋势策略自动新仓",
+                "evaluated_at": "2026-08-11T09:20:00",
+            },
+            ensure_ascii=False,
+        ),
+    )
+
+    broker.process_bar(
+        "600000",
+        Bar(datetime(2026, 8, 11, 15), 10.0, 10.5, 9.8, 10.2, 1_000),
+    )
+
+    state = broker.dashboard_state()
+    assert state["positions"] == []
+    rejected = next(item for item in state["orders"] if item["id"] == order["id"])
+    assert rejected["status"] == "REJECTED"
+    assert "禁止趋势策略自动新仓" in rejected["message"]
+
+
+def test_ma20_entry_gate_does_not_cancel_other_strategy_auto_orders(tmp_path):
+    broker = PaperBroker(
+        PaperTradingSettings(
+            initial_cash=100_000,
+            database_path=str(tmp_path / "ma20-strategy-scope.db"),
+            commission_rate=0,
+            min_commission=0,
+            stamp_duty_rate=0,
+            slippage_bps=0,
+            enforce_t1=False,
+        )
+    )
+    range_order = broker.submit_signal(
+        {
+            "analysis": {
+                "symbol": "600001",
+                "name": "横盘测试",
+                "bar_time": "2026-08-10T15:00:00",
+                "features": {"atr14": 0.4},
+                "primary": {
+                    "strategy": "range_rotation_sentiment",
+                    "score": 90,
+                    "plan": {
+                        "order_type": "limit",
+                        "direction": "long",
+                        "entry": 10.0,
+                        "stop": 9.0,
+                        "target1": 11.0,
+                        "target2": 12.0,
+                    },
+                },
+            }
+        }
+    )
+    assert range_order is not None
+
+    result = broker.apply_market_regime_before_bar(
+        "600001",
+        Bar(datetime(2026, 8, 11, 15), 10.0, 10.2, 9.8, 10.1, 1_000),
+        {"state": NORMAL, "entry_ma_blocked": True},
+        atr14=0.4,
+        settings=MarketRegimeSettings(enabled=True, entry_ma_filter_enabled=True),
+    )
+
+    assert result.get("cancelled_orders", 0) == 0
+    current = next(
+        item
+        for item in broker.dashboard_state()["orders"]
+        if item["id"] == range_order["id"]
+    )
+    assert current["status"] == "PENDING"

@@ -1,4 +1,13 @@
-const state = { data: null, loading: false, activeView: 'overview', quoteName: '' };
+const state = {
+  data: null,
+  loading: false,
+  activeView: 'overview',
+  quoteName: '',
+  dirtySettings: new Set(),
+  savingSettings: new Set(),
+  resetAccount: { dirty: false, saving: false },
+  equityView: { range: '1h', endIndex: null, followLatest: true },
+};
 const AUTOMATIC_STRATEGY_KEY = 'strict_single_cash_gate_405';
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -44,7 +53,7 @@ function bindNavigation() {
 function switchView(view) {
   const titles = {
     overview: ['模拟交易总览', '账户表现 / 市场机会 / 风险控制'],
-    radar: ['全主板市场雷达', '日K规则扫描 / Top 10 / 单股即时分析'],
+  radar: ['权限内A股市场雷达', '日K规则扫描 / Top 10 / 单股即时分析'],
     paper: ['模拟交易中心', '资金管理 / 条件挂单 / 自动止盈止损'],
     orders: ['订单与成交', '模拟委托 / 成交明细 / 系统日志'],
     analytics: ['绩效分析', '净值表现 / 盈亏分布 / 风险指标'],
@@ -71,7 +80,13 @@ function bindActions() {
   $('#quoteBtn').addEventListener('click', getQuote);
   $('#orderForm').addEventListener('submit', submitOrder);
   $('#settingsForm').addEventListener('submit', saveSettings);
+  $('#settingsForm').addEventListener('input', event => {
+    if (event.target?.id) state.dirtySettings.add(event.target.id);
+  });
+  ['settingStrictSwitch', 'settingChinext', 'settingStarMarket', 'settingT1']
+    .forEach(id => $(`#${id}`).addEventListener('change', saveSettingToggle));
   $('#resetAccountBtn').addEventListener('click', () => $('#confirmModal').classList.add('open'));
+  $('#resetCash').addEventListener('input', () => { state.resetAccount.dirty = true; });
   $('[data-modal-close]').addEventListener('click', () => $('#confirmModal').classList.remove('open'));
   $('#confirmResetBtn').addEventListener('click', resetAccount);
   $('#confirmModal').addEventListener('click', event => {
@@ -81,6 +96,25 @@ function bindActions() {
   $('#orderType').addEventListener('change', updateOrderSide);
   ['#orderPrice', '#orderQuantity'].forEach(id => $(id).addEventListener('input', updateEstimate));
   document.addEventListener('click', handleDelegatedClick);
+  $$('[data-equity-range] button').forEach(button => button.addEventListener('click', () => {
+    state.equityView.range = button.dataset.range;
+    state.equityView.followLatest = true;
+    state.equityView.endIndex = null;
+    renderCharts();
+  }));
+  ['#equityScroll', '#analyticsEquityScroll'].forEach(selector => $(selector).addEventListener('input', event => {
+    const max = Number(event.target.max || 0);
+    state.equityView.endIndex = Number(event.target.value || 0);
+    state.equityView.followLatest = state.equityView.endIndex >= max;
+    renderCharts();
+  }));
+  $$('[data-equity-latest]').forEach(button => button.addEventListener('click', () => {
+    state.equityView.followLatest = true;
+    state.equityView.endIndex = null;
+    renderCharts();
+  }));
+  bindEquityChartHover($('#equityChart'), $('#equityTooltip'));
+  bindEquityChartHover($('#analyticsEquityChart'), $('#analyticsEquityTooltip'));
   window.addEventListener('resize', debounce(renderCharts, 120));
 }
 
@@ -114,25 +148,65 @@ function renderHeader() {
   $('#autoText').className = account.auto_enabled ? 'positive' : '';
   $('#paperAutoBtn').textContent = account.auto_enabled ? '暂停自动交易' : '启用自动交易';
   const banner = $('#scanBanner');
+  const bannerState = scanBannerState(status);
   banner.classList.toggle('running', Boolean(status.running));
-  $('#scanMessage').textContent = status.running ? '规则引擎正在工作' : status.stage === 'error' ? '扫描发生错误' : '规则引擎已就绪';
-  $('#scanMeta').textContent = status.message || '等待下一次日K扫描';
+  banner.classList.toggle('warning', bannerState.warning);
+  $('#scanMessage').textContent = bannerState.title;
+  $('#scanMeta').textContent = bannerState.message;
   [$('#scanBtn'), $('#radarScanBtn')].forEach(button => {
     button.disabled = Boolean(status.running);
     button.lastChild.textContent = status.running ? '扫描中' : button.id === 'scanBtn' ? '立即扫描' : '重新扫描';
   });
 }
 
+function scanBannerState(status) {
+  const issues = (status.background_checks || []).filter(item => item.error);
+  const failed = ['error', 'data_error'].includes(status.stage);
+  const warning = failed || issues.length > 0 || status.stage === 'partial';
+  let title = status.running ? '规则引擎正在工作' : '规则引擎已就绪';
+  if (failed) title = status.stage === 'data_error' ? '行情获取异常 · 等待重试' : '扫描未完成';
+  else if (issues.length) title = status.running ? '扫描中 · 部分检查异常' : '自动检查异常 · 等待重试';
+  else if (status.stage === 'partial') title = '扫描完成 · 部分股票失败';
+  const details = issues.map(item => `${item.name}：${item.error}${item.retry_at ? `（${item.retry_at.slice(11, 19)}后重试）` : ''}`);
+  const message = [status.message || '等待下一次日K扫描', ...details].join('；');
+  return { title, message, warning };
+}
+
 function renderRealtimeState() {
   const realtime = state.data?.realtime || {};
   const card = $('#quoteStateCard');
   ['quote-loading', 'quote-live', 'quote-closed', 'quote-error'].forEach(name => card.classList.remove(name));
-  const status = !realtime.available ? 'error' : realtime.market_status === 'trading' ? 'live' : 'closed';
+  const isTrading = realtime.market_status === 'trading';
+  const requested = Number(realtime.requested || 0);
+  const received = Number(realtime.received || 0);
+  const hasError = Boolean(String(realtime.error || '').trim());
+  // 休市或当前没有持仓、挂单需要报价，都是正常状态，不能因为
+  // available=false 就误报“行情异常”。只有交易时段确实拉取失败才报警。
+  const status = !isTrading
+    ? 'closed'
+    : requested === 0 && !hasError
+      ? 'live'
+      : realtime.available && !hasError
+        ? 'live'
+        : 'error';
   card.classList.add(`quote-${status}`);
-  const label = status === 'live' ? '实时更新中' : status === 'closed' ? '休市快照' : '行情异常';
+  const label = status === 'closed'
+    ? '休市快照'
+    : status === 'error'
+      ? '行情异常'
+      : requested === 0
+        ? '行情待命'
+        : '实时更新中';
   setText('#quoteStateText', label);
-  setText('#quoteStateMeta', realtime.latest_trade_time ? `${clockTime(realtime.latest_trade_time)} · ${realtime.received}/${realtime.requested}` : '实时行情 · 3秒');
-  card.title = realtime.error || `${realtime.source || '东方财富秒级行情快照'}；会有少量延迟，不是交易所直接推送的每笔成交`;
+  const meta = realtime.latest_trade_time
+    ? `${clockTime(realtime.latest_trade_time)} · ${received}/${requested}`
+    : !isTrading
+      ? '当前休市 · 无需盘中报价'
+      : requested === 0
+        ? '暂无持仓或挂单需要报价'
+        : `行情接收 ${received}/${requested}`;
+  setText('#quoteStateMeta', meta);
+  card.title = realtime.error || `${realtime.source || '腾讯主用 / 东方财富备用'}；会有少量延迟，不是交易所直接推送的每笔成交`;
 }
 
 function renderMarketRegime() {
@@ -194,6 +268,13 @@ function renderMetrics() {
   setText('#riskPerTrade', `${num(state.data.settings.risk_per_trade_pct * 100, 2)}%`);
   setText('#riskMaxPosition', `${num(state.data.settings.max_position_pct * 100, 2)}%`);
   setText('#riskMaxCount', `${state.data.settings.max_positions}只`);
+  const activityOverlay = state.data.engine?.activity_position_overlay || {};
+  const activityLatest = activityOverlay.latest || {};
+  const volumeSurge = activityOverlay.volume_surge || {};
+  const activityText = activityOverlay.enabled
+    ? `普通×${num(activityOverlay.base_multiplier || 1, 2)} · 活跃孤立×${num(activityOverlay.hot_multiplier || 1, 2)} · 同群确认×${num(activityOverlay.peer_confirmed_multiplier || 1, 2)}${activityLatest.strong_bull ? ' · 强牛再×1.10' : ''}${volumeSurge.sizing_multiplier ? ` · 趋势/小市值倍量再×${num(volumeSurge.sizing_multiplier, 2)}` : ''}${activityLatest.as_of ? ` · 本轮同群确认${activityLatest.peer_confirmed || 0}/${activityLatest.eligible || 0}只 · 倍量${activityLatest.volume_surge || 0}/${activityLatest.volume_eligible || 0}只` : ''}`
+    : '仅在总策略自动运行时启用';
+  setText('#riskActivitySizing', activityText);
   const usage = a.equity ? a.market_value / a.equity * 100 : 0;
   $('#riskUsage').textContent = `${num(usage, 0)}%`;
   $('#riskRing').style.background = `conic-gradient(var(--green) 0 ${Math.min(100, usage)}%,#edf0f5 ${Math.min(100, usage)}% 100%)`;
@@ -237,7 +318,7 @@ function renderRadar() {
   }).join('') : emptyBox('暂无合格机会');
   const metrics = [
     ['扫描时间', scan.scanned_at ? shortDate(scan.scanned_at) : '—'],
-    ['主板股票池', scan.universe_size || 0],
+      ['权限内股票池', scan.universe_size || 0],
     ['成功读取日线', scan.analyzed || 0],
     ['前日成交不足', scan.liquidity_filtered || 0],
     ['全部合格', scan.confirmed || 0],
@@ -288,8 +369,25 @@ function paperPositionRow(p) {
 function renderOrders() {
   const orders = state.data.orders || [];
   const pending = orders.filter(order => ['NEW', 'PENDING'].includes(order.status));
-  $('#pendingOrders').innerHTML = pending.map(order => `<tr><td>#${order.id}</td><td>${stockCell(order)}</td><td class="${order.side === 'BUY' ? 'positive' : 'negative'}">${sideName(order.side)}</td><td>${sourceName(order.source)}</td><td>${order.quantity.toLocaleString()}股</td><td>${conditionRule(order)}${order.quote_available ? `<br><small>当前 ${price(order.live_price)}</small>` : ''}</td><td class="red">${optionalPrice(order.stop_loss)}</td><td>${optionalPrice(order.target1)} / ${optionalPrice(order.target2)}</td><td>${order.signal_score ?? '—'}</td><td>${formatTime(order.created_at)}</td><td><button class="mini-action danger" data-cancel-order="${order.id}">撤单</button></td></tr>`).join('') || emptyRow(11, '没有待触发模拟订单');
+  $('#pendingOrders').innerHTML = pending.map(order => `<tr><td>#${order.id}</td><td>${stockCell(order)}</td><td class="${order.side === 'BUY' ? 'positive' : 'negative'}">${sideName(order.side)}</td><td>${sourceName(order.source)}</td><td>${order.quantity.toLocaleString()}股</td><td>${conditionRule(order)}${order.quote_available ? `<br><small>当前 ${price(order.live_price)}</small>` : ''}${activityOrderText(order)}</td><td class="red">${optionalPrice(order.stop_loss)}</td><td>${optionalPrice(order.target1)} / ${optionalPrice(order.target2)}</td><td>${order.signal_score ?? '—'}</td><td>${formatTime(order.created_at)}</td><td><button class="mini-action danger" data-cancel-order="${order.id}">撤单</button></td></tr>`).join('') || emptyRow(11, '没有待触发模拟订单');
   $('#orderHistory').innerHTML = orders.map(order => `<tr><td>#${order.id}</td><td>${formatTime(order.created_at)}</td><td>${stockCell(order)}</td><td class="${order.side === 'BUY' ? 'positive' : 'negative'}">${sideName(order.side)}</td><td>${orderTypeName(order.order_type)}</td><td>${order.quantity.toLocaleString()}</td><td>${price(order.trigger_price || order.requested_price)}</td><td><span class="status-pill status-${order.status}">${statusName(order.status)}</span></td><td>${sourceName(order.source)}</td><td>${escapeHtml(plainLanguage(order.message || '—'))}</td></tr>`).join('') || emptyRow(10, '暂无委托记录');
+}
+
+function activityOrderText(order) {
+  if (order.side !== 'BUY' || !order.activity_label) return '';
+  const multiplier = Number(order.sizing_multiplier || 1);
+  const details = [];
+  if (order.activity_annual_limit_ups !== null && order.activity_annual_limit_ups !== undefined) details.push(`年内涨停${order.activity_annual_limit_ups}次`);
+  if (order.activity_recent_limit_ups !== null && order.activity_recent_limit_ups !== undefined) details.push(`近月${order.activity_recent_limit_ups}次`);
+  if (order.activity_peer_count) details.push(`同群${order.activity_peer_count}只`);
+  if (order.activity_peer_median_return20_pct !== null && order.activity_peer_median_return20_pct !== undefined) details.push(`同群20日中位${num(order.activity_peer_median_return20_pct, 1)}%`);
+  if (order.activity_peer_breadth !== null && order.activity_peer_breadth !== undefined) details.push(`同群上涨宽度${num(Number(order.activity_peer_breadth) * 100, 0)}%`);
+  if (order.activity_strong_bull_boosted) details.push('强牛加成');
+  if (order.activity_volume_surge) {
+    details.push(`近${order.activity_volume_recent_days || 7}日倍量${order.activity_volume_surge_days || 1}天`);
+    if (order.activity_volume_surge_max_ratio) details.push(`最大${num(order.activity_volume_surge_max_ratio, 2)}倍`);
+  }
+  return `<br><small title="${escapeHtml(details.join(' · '))}">${escapeHtml(order.activity_label)} · 原仓位×${num(multiplier, 2)}</small>`;
 }
 
 function renderTrades() {
@@ -327,20 +425,35 @@ function renderAnalytics() {
 
 function renderSettings() {
   const s = state.data.settings;
-  $('#settingRisk').value = num(s.risk_per_trade_pct * 100, 2);
-  $('#settingPosition').value = num(s.max_position_pct * 100, 2);
-  $('#settingMaxPositions').value = s.max_positions;
-  $('#settingStrictSwitch').checked = s.strict_switch_protection !== false;
-  $('#settingCommission').value = num(s.commission_rate * 100, 4);
-  $('#settingMinCommission').value = s.min_commission;
-  $('#settingStamp').value = num(s.stamp_duty_rate * 100, 4);
-  $('#settingSlippage').value = s.slippage_bps;
-  $('#settingTp1Exit').value = num(s.tp1_exit_pct * 100, 0);
-  $('#settingBreakevenR').value = num(s.breakeven_trigger_r, 2);
-  $('#settingHardStopLoss').value = num(s.hard_stop_loss_pct, 2);
-  $('#settingHardStopAtr').value = num(s.hard_stop_atr_multiple, 2);
-  $('#settingT1').checked = Boolean(s.enforce_t1);
-  $('#resetCash').value = state.data.account.initial_cash;
+  const value = (id, next) => {
+    if (!state.dirtySettings.has(id) && !state.savingSettings.has(id)) $(`#${id}`).value = next;
+  };
+  const checked = (id, next) => {
+    if (!state.dirtySettings.has(id) && !state.savingSettings.has(id)) $(`#${id}`).checked = Boolean(next);
+  };
+  value('settingRisk', num(s.risk_per_trade_pct * 100, 2));
+  value('settingPosition', num(s.max_position_pct * 100, 2));
+  value('settingMaxPositions', s.max_positions);
+  checked('settingStrictSwitch', s.strict_switch_protection !== false);
+  checked('settingChinext', s.chinext_enabled);
+  checked('settingStarMarket', s.star_market_enabled);
+  value('settingCommission', num(s.commission_rate * 100, 4));
+  value('settingMinCommission', s.min_commission);
+  value('settingStamp', num(s.stamp_duty_rate * 100, 4));
+  value('settingSlippage', s.slippage_bps);
+  value('settingTp1Exit', num(s.tp1_exit_pct * 100, 0));
+  value('settingBreakevenR', num(s.breakeven_trigger_r, 2));
+  value('settingHardStopLoss', num(s.hard_stop_loss_pct, 2));
+  value('settingHardStopAtr', num(s.hard_stop_atr_multiple, 2));
+  checked('settingT1', s.enforce_t1);
+  const resetCash = $('#resetCash');
+  if (
+    !state.resetAccount.dirty
+    && !state.resetAccount.saving
+    && document.activeElement !== resetCash
+  ) {
+    resetCash.value = state.data.account.initial_cash;
+  }
 }
 
 function renderStrategyControl() {
@@ -400,16 +513,65 @@ function renderCharts() {
   const curve = state.data.equity_curve || [];
   const showCurve = curve.length > 1;
   $('#equityEmpty').style.display = showCurve ? 'none' : 'grid';
-  drawLineChart($('#equityChart'), curve.map(item => Number(item.equity)), '#6255e7');
-  drawLineChart($('#analyticsEquityChart'), curve.map(item => Number(item.equity)), '#6255e7');
+  const windowed = equityChartWindow(curve);
+  syncEquityChartControls(curve, windowed);
+  const initialCash = Number(state.data?.account?.initial_cash || 0);
+  drawLineChart($('#equityChart'), windowed.points, '#6255e7', initialCash);
+  drawLineChart($('#analyticsEquityChart'), windowed.points, '#6255e7', initialCash);
   const sells = (state.data.trades || []).filter(item => item.side === 'SELL').slice().reverse();
   drawBarChart($('#tradePnlChart'), sells.map(item => Number(item.realized_pnl)));
+}
+
+function equityChartWindow(curve) {
+  const points = curve
+    .map((item, index) => ({ ...item, _index: index, equity: Number(item.equity), _time: new Date(item.recorded_at).getTime() }))
+    .filter(item => Number.isFinite(item.equity) && Number.isFinite(item._time));
+  if (!points.length) return { points: [], endIndex: 0, sourceEndIndex: 0, label: '暂无净值记录' };
+  const sourceEndIndex = points.length - 1;
+  const requestedEnd = state.equityView.followLatest || state.equityView.endIndex == null
+    ? sourceEndIndex
+    : Math.max(0, Math.min(sourceEndIndex, Number(state.equityView.endIndex)));
+  state.equityView.endIndex = requestedEnd;
+  const end = points[requestedEnd];
+  let startIndex = 0;
+  if (state.equityView.range === 'today') {
+    const endDate = new Date(end._time);
+    const dayStart = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate()).getTime();
+    startIndex = points.findIndex((item, index) => index <= requestedEnd && item._time >= dayStart);
+    if (startIndex < 0) startIndex = requestedEnd;
+  } else if (state.equityView.range !== 'all') {
+    const duration = state.equityView.range === '30m' ? 30 * 60 * 1000 : 60 * 60 * 1000;
+    const threshold = end._time - duration;
+    startIndex = points.findIndex((item, index) => index <= requestedEnd && item._time >= threshold);
+    if (startIndex < 0) startIndex = requestedEnd;
+  }
+  let visible = points.slice(startIndex, requestedEnd + 1);
+  if (visible.length === 1 && startIndex > 0) {
+    const previous = points[startIndex - 1];
+    const maxContextGap = state.equityView.range === '30m' ? 60 * 60 * 1000 : 2 * 60 * 60 * 1000;
+    if (state.equityView.range === 'all' || end._time - previous._time <= maxContextGap) visible = [previous, ...visible];
+  }
+  const first = visible[0] || end;
+  const label = `${chartTimeLabel(first.recorded_at, true)} – ${chartTimeLabel(end.recorded_at, false)} · ${visible.length} 个点`;
+  return { points: visible, endIndex: requestedEnd, sourceEndIndex, label };
+}
+
+function syncEquityChartControls(curve, windowed) {
+  $$('[data-equity-range] button').forEach(button => button.classList.toggle('active', button.dataset.range === state.equityView.range));
+  ['#equityWindowLabel', '#analyticsEquityWindowLabel'].forEach(selector => setText(selector, windowed.label));
+  ['#equityScroll', '#analyticsEquityScroll'].forEach(selector => {
+    const input = $(selector);
+    input.max = String(Math.max(0, windowed.sourceEndIndex));
+    input.value = String(Math.max(0, windowed.endIndex));
+    input.disabled = curve.length < 2 || state.equityView.range === 'all';
+  });
+  $$('[data-equity-latest]').forEach(button => { button.disabled = state.equityView.followLatest; });
 }
 
 async function startScan() {
   try {
     const result = await api('/api/scan', { method: 'POST', body: JSON.stringify({}) });
-    toast(result.started ? '扫描已启动' : '扫描已经在运行', result.started ? '正在强制更新市场状态、运行策略并扫描全主板，页面会自动刷新进度。' : '不用重复点击，规则引擎没有偷懒。', 'success');
+    toast(result.started ? '扫描已启动' : '扫描已经在运行', result.started ? '正在强制更新市场状态、运行策略并扫描权限内A股，页面会自动刷新进度。' : '不用重复点击，规则引擎没有偷懒。', 'success');
     await loadDashboard();
   } catch (error) { toast('启动失败', error.message, 'error'); }
 }
@@ -496,6 +658,8 @@ async function saveSettings(event) {
     max_position_pct: Number($('#settingPosition').value) / 100,
     max_positions: Number($('#settingMaxPositions').value),
     strict_switch_protection: $('#settingStrictSwitch').checked,
+    chinext_enabled: $('#settingChinext').checked,
+    star_market_enabled: $('#settingStarMarket').checked,
     commission_rate: Number($('#settingCommission').value) / 100,
     min_commission: Number($('#settingMinCommission').value),
     stamp_duty_rate: Number($('#settingStamp').value) / 100,
@@ -506,17 +670,93 @@ async function saveSettings(event) {
     hard_stop_atr_multiple: Number($('#settingHardStopAtr').value),
     enforce_t1: $('#settingT1').checked,
   };
-  try { await api('/api/settings', { method: 'PUT', body: JSON.stringify(body) }); toast('设置已保存', '新的模拟风控参数将在后续委托中生效。', 'success'); await loadDashboard(); }
+  try {
+    const result = await api('/api/settings', { method: 'PUT', body: JSON.stringify(body) });
+    state.dirtySettings.clear();
+    toast(
+      '设置已保存',
+      result.scan_started || result.scan_queued
+        ? '板块权限已生效，正在按新的权限股票池重新扫描。'
+        : '新的模拟风控参数将在后续委托中生效。',
+      'success',
+    );
+    await loadDashboard();
+  }
   catch (error) { toast('保存失败', error.message, 'error'); }
 }
 
-async function resetAccount() {
+async function saveSettingToggle(event) {
+  const control = event.target;
+  const mapping = {
+    settingStrictSwitch: 'strict_switch_protection',
+    settingChinext: 'chinext_enabled',
+    settingStarMarket: 'star_market_enabled',
+    settingT1: 'enforce_t1',
+  };
+  const key = mapping[control.id];
+  if (!key || state.savingSettings.has(control.id)) return;
+  state.savingSettings.add(control.id);
+  control.disabled = true;
   try {
-    await api('/api/account/reset', { method: 'POST', body: JSON.stringify({ initial_cash: Number($('#resetCash').value) }) });
+    const result = await api('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ [key]: control.checked }),
+    });
+    state.dirtySettings.delete(control.id);
+    const poolChanged = (result.board_permissions_changed || []).length > 0;
+    toast(
+      '开关已保存',
+      poolChanged
+        ? `股票池权限已更新，${result.scan_queued ? '当前扫描结束后会自动重扫' : '已经开始按新股票池重扫'}。`
+        : '远程和本地页面都会读取同一份已保存设置。',
+      'success',
+    );
+  } catch (error) {
+    state.dirtySettings.delete(control.id);
+    toast('开关保存失败', error.message, 'error');
+  } finally {
+    state.savingSettings.delete(control.id);
+    control.disabled = false;
+    await loadDashboard(true);
+  }
+}
+
+async function resetAccount() {
+  if (state.resetAccount.saving) return;
+  const input = $('#resetCash');
+  const initialCash = Number(input.value);
+  if (!Number.isFinite(initialCash) || initialCash < 10000) {
+    toast('金额无效', '新的初始资金至少为10,000元。', 'error');
+    input.focus();
+    return;
+  }
+  state.resetAccount.saving = true;
+  input.disabled = true;
+  $('#confirmResetBtn').disabled = true;
+  try {
+    const result = await api('/api/account/reset', {
+      method: 'POST',
+      body: JSON.stringify({ initial_cash: initialCash }),
+    });
+    const savedCash = Number(result.account?.initial_cash);
+    if (!Number.isFinite(savedCash) || Math.abs(savedCash - initialCash) > 0.005) {
+      throw new Error(`服务器返回的初始资金与输入不一致：${savedCash || '未知'}`);
+    }
+    input.value = String(savedCash);
+    if (state.data?.account) state.data.account = { ...state.data.account, ...result.account };
     $('#confirmModal').classList.remove('open');
-    toast('模拟账户已重置', '所有模拟交易数据已清空，规则报告仍保留。', 'success');
-    await loadDashboard();
-  } catch (error) { toast('重置失败', error.message, 'error'); }
+    toast('模拟账户已重置', `初始资金已设为${money(savedCash)}；所有模拟交易数据已清空。`, 'success');
+    while (state.loading) await new Promise(resolve => setTimeout(resolve, 25));
+    await loadDashboard(true);
+    state.resetAccount.dirty = false;
+  } catch (error) {
+    state.resetAccount.dirty = true;
+    toast('重置失败', error.message, 'error');
+  } finally {
+    state.resetAccount.saving = false;
+    input.disabled = false;
+    $('#confirmResetBtn').disabled = false;
+  }
 }
 
 async function handleDelegatedClick(event) {
@@ -571,14 +811,16 @@ function updateEstimate() {
   setText('#orderEstimate', money(Number($('#orderPrice').value || 0) * Number($('#orderQuantity').value || 0)));
 }
 
-function drawLineChart(canvas, values, color) {
+function drawLineChart(canvas, points, color, referenceValue = null) {
   if (!canvas || canvas.offsetWidth === 0) return;
   const { ctx, width, height, dpr } = prepareCanvas(canvas);
   ctx.clearRect(0, 0, width, height);
-  const pad = { l: 54*dpr, r: 18*dpr, t: 18*dpr, b: 29*dpr };
+  const pad = { l: 58*dpr, r: 18*dpr, t: 18*dpr, b: 34*dpr };
   const plotW = width - pad.l - pad.r, plotH = height - pad.t - pad.b;
-  const points = values.length ? values : [0];
-  let min = Math.min(...points), max = Math.max(...points);
+  const chartPoints = points.length ? points : [{ equity: 0, recorded_at: null, _time: 0 }];
+  const values = chartPoints.map(item => Number(item.equity));
+  let min = Math.min(...values), max = Math.max(...values);
+  if (Number.isFinite(referenceValue) && referenceValue > 0) { min = Math.min(min, referenceValue); max = Math.max(max, referenceValue); }
   if (max === min) { const spread = Math.max(1, Math.abs(max)*.015); max += spread; min -= spread; }
   ctx.font = `${11*dpr}px system-ui`; ctx.fillStyle = '#9aa1b1'; ctx.strokeStyle = '#eceef4'; ctx.lineWidth = dpr;
   for (let i=0;i<5;i++) {
@@ -586,11 +828,84 @@ function drawLineChart(canvas, values, color) {
     ctx.beginPath(); ctx.moveTo(pad.l,y); ctx.lineTo(width-pad.r,y); ctx.stroke();
     ctx.fillText(compactMoney(max-(max-min)*i/4), 2*dpr, y+3*dpr);
   }
-  const coords = points.map((value,index) => ({ x: pad.l + (points.length === 1 ? plotW/2 : plotW*index/(points.length-1)), y: pad.t + (max-value)/(max-min)*plotH }));
+  if (Number.isFinite(referenceValue) && referenceValue >= min && referenceValue <= max) {
+    const referenceY = pad.t + (max-referenceValue)/(max-min)*plotH;
+    ctx.save(); ctx.setLineDash([5*dpr,5*dpr]); ctx.strokeStyle='#b8bdc9';
+    ctx.beginPath(); ctx.moveTo(pad.l,referenceY); ctx.lineTo(width-pad.r,referenceY); ctx.stroke(); ctx.restore();
+  }
+  const times = chartPoints.map((item, index) => Number.isFinite(item._time) ? item._time : new Date(item.recorded_at).getTime() || index);
+  const coords = values.map((value,index) => ({
+    // Valid trading minutes share the horizontal space evenly. Overnight and
+    // lunch gaps are represented by a break, not by a long fake price move.
+    x: pad.l + (values.length === 1 ? plotW/2 : plotW*index/(values.length-1)),
+    y: pad.t + (max-value)/(max-min)*plotH,
+  }));
+  const segments=[];
+  let segment=[];
+  coords.forEach((point,index)=>{
+    const gap=index > 0 ? times[index]-times[index-1] : 0;
+    if(segment.length && gap > 10*60*1000){segments.push(segment);segment=[];}
+    segment.push(point);
+  });
+  if(segment.length)segments.push(segment);
   const gradient = ctx.createLinearGradient(0,pad.t,0,height-pad.b); gradient.addColorStop(0,'rgba(98,85,231,.20)'); gradient.addColorStop(1,'rgba(98,85,231,.015)');
-  ctx.beginPath(); coords.forEach((p,i) => i ? ctx.lineTo(p.x,p.y) : ctx.moveTo(p.x,p.y)); ctx.lineTo(coords.at(-1).x,height-pad.b); ctx.lineTo(coords[0].x,height-pad.b); ctx.closePath(); ctx.fillStyle=gradient; ctx.fill();
-  ctx.beginPath(); coords.forEach((p,i) => i ? ctx.lineTo(p.x,p.y) : ctx.moveTo(p.x,p.y)); ctx.strokeStyle=color; ctx.lineWidth=2*dpr; ctx.stroke();
+  segments.forEach(points=>{
+    if(points.length > 1){
+      ctx.beginPath(); points.forEach((p,i)=>i?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y)); ctx.lineTo(points.at(-1).x,height-pad.b); ctx.lineTo(points[0].x,height-pad.b); ctx.closePath(); ctx.fillStyle=gradient; ctx.fill();
+      ctx.beginPath(); points.forEach((p,i)=>i?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y)); ctx.strokeStyle=color; ctx.lineWidth=2*dpr; ctx.stroke();
+    }
+  });
   if (coords.length) { const p=coords.at(-1); ctx.beginPath(); ctx.arc(p.x,p.y,3*dpr,0,Math.PI*2); ctx.fillStyle=color; ctx.fill(); ctx.strokeStyle='white'; ctx.lineWidth=2*dpr; ctx.stroke(); }
+  if (chartPoints[0]?.recorded_at) {
+    ctx.fillStyle='#9aa1b1'; ctx.font=`${10*dpr}px system-ui`;
+    const labels = [chartPoints[0], chartPoints[Math.floor((chartPoints.length-1)/2)], chartPoints.at(-1)];
+    labels.forEach((item,index) => {
+      ctx.textAlign = index === 0 ? 'left' : index === 2 ? 'right' : 'center';
+      const x = index === 0 ? pad.l : index === 2 ? width-pad.r : pad.l+plotW/2;
+      ctx.fillText(chartTimeLabel(item.recorded_at, chartPoints.length > 2 && index === 0), x, height-8*dpr);
+    });
+    ctx.textAlign='left';
+  }
+  canvas._equityChartMeta = { points: chartPoints, coords: coords.map(item => ({ x:item.x/dpr, y:item.y/dpr })) };
+}
+
+function bindEquityChartHover(canvas, tooltip) {
+  if (!canvas || !tooltip) return;
+  canvas.addEventListener('mousemove', event => {
+    const meta = canvas._equityChartMeta;
+    if (!meta?.coords?.length || !meta.points[0]?.recorded_at) return;
+    const canvasRect = canvas.getBoundingClientRect();
+    const wrapRect = canvas.parentElement.getBoundingClientRect();
+    const pointerX = event.clientX-canvasRect.left;
+    let nearest = 0;
+    meta.coords.forEach((point,index) => {
+      if (Math.abs(point.x-pointerX) < Math.abs(meta.coords[nearest].x-pointerX)) nearest=index;
+    });
+    const item = meta.points[nearest];
+    const initialCash = Number(state.data?.account?.initial_cash || 0);
+    const change = initialCash > 0 ? (Number(item.equity)/initialCash-1)*100 : 0;
+    tooltip.innerHTML = `<span>${escapeHtml(chartTimestamp(item.recorded_at))}</span><strong>${money(item.equity)}</strong><span class="${signClass(change)}">相对初始资金 ${change>=0?'+':''}${num(change,2)}%</span>`;
+    tooltip.style.display='block';
+    const localX=event.clientX-wrapRect.left, localY=event.clientY-wrapRect.top;
+    const left=Math.max(7,Math.min(wrapRect.width-tooltip.offsetWidth-7,localX+13));
+    const top=Math.max(7,Math.min(wrapRect.height-tooltip.offsetHeight-7,localY-tooltip.offsetHeight-9));
+    tooltip.style.left=`${left}px`; tooltip.style.top=`${top}px`;
+  });
+  canvas.addEventListener('mouseleave', () => { tooltip.style.display='none'; });
+}
+
+function chartTimeLabel(value, includeDate=false) {
+  if (!value) return '—';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value).slice(5,16);
+  const time = date.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false});
+  return includeDate ? `${date.getMonth()+1}-${String(date.getDate()).padStart(2,'0')} ${time}` : time;
+}
+
+function chartTimestamp(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value || '—');
+  return date.toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
 }
 
 function drawBarChart(canvas, values) {

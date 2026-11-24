@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import re
+import threading
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -19,6 +20,7 @@ except ImportError:  # pragma: no cover - depends on local environment
     _CURL_CFFI = False
 
 from .models import Bar
+from .background_checks import readable_error
 
 _CN_TZ = ZoneInfo("Asia/Shanghai")
 _KLT = {"5m": "5", "15m": "15", "30m": "30", "60m": "60", "1d": "101"}
@@ -47,9 +49,30 @@ class FetchResult:
 class EastMoneyProvider:
     """Small standalone East Money K-line client for A shares and common indices."""
 
-    def __init__(self, *, timeout: float = 15.0, attempts: int = 3) -> None:
+    def __init__(self, *, timeout: float = 8.0, attempts: int = 2) -> None:
         self.timeout = timeout
         self.attempts = attempts
+        self._connections = threading.local()
+        self._network_lock = threading.Lock()
+        self._network_failures = 0
+        self._retry_after = 0.
+        self._last_good_request = 0.
+        self._preferred_host = _HOSTS[0]
+
+    def _transport(self):
+        # Reuse connections within each scan worker, not across threads.
+        session = getattr(self._connections, "session", None)
+        if session is None:
+            factory = getattr(_http, "Session", None)
+            session = factory() if factory else _http
+            self._connections.session = session
+        return session
+
+    def _discard_connection(self) -> None:
+        session = getattr(self._connections, "session", None)
+        if session is not None and session is not _http:
+            session.close()
+        self._connections.session = None
 
     def fetch(
         self,
@@ -108,9 +131,19 @@ class EastMoneyProvider:
         )
 
     def _request(self, params: dict[str, str]) -> dict[str, Any]:
+        started = time.monotonic()
+        with self._network_lock:
+            remaining = self._retry_after-started
+            if remaining > 0:
+                raise DataError(f"日K接口正在冷却重试，约{int(remaining)+1}秒后再检查；未使用旧行情替代")
+            hosts = tuple(dict.fromkeys((self._preferred_host, *_HOSTS)))
+        deadline = started+min(20., max(1., self.timeout*2))
         last_error: Exception | None = None
+        network_failed = False
         for attempt in range(self.attempts):
-            for host in _HOSTS:
+            for host in hosts:
+                if time.monotonic() >= deadline:
+                    break
                 headers = {
                     "User-Agent": "Mozilla/5.0 PA-Rule-Engine/1.0",
                     "Referer": "https://quote.eastmoney.com/",
@@ -122,24 +155,42 @@ class EastMoneyProvider:
                     kwargs: dict[str, Any] = {
                         "params": params,
                         "headers": headers,
-                        "timeout": self.timeout,
+                        "timeout": max(.1, min(self.timeout, deadline-time.monotonic())),
                     }
                     if _CURL_CFFI:
                         kwargs["impersonate"] = "chrome"
-                    response = _http.get(
+                    response = self._transport().get(
                         f"https://{host}/api/qt/stock/kline/get",
                         **kwargs,
                     )
                     response.raise_for_status()
                     payload = response.json()
-                    if payload.get("data"):
+                    data = payload.get("data") or {}
+                    if data.get("klines"):
+                        expected_code = params["secid"].split(".", 1)[-1]
+                        if str(data.get("code") or expected_code) != expected_code:
+                            raise DataError("行情返回的股票代码与请求不一致，已拒绝使用")
+                        with self._network_lock:
+                            self._network_failures = 0
+                            self._retry_after = 0.
+                            self._last_good_request = max(self._last_good_request, started)
+                            self._preferred_host = host
                         return payload
                     last_error = DataError(str(payload.get("message") or "空响应"))
                 except Exception as exc:  # noqa: BLE001
                     last_error = exc
-            if attempt + 1 < self.attempts:
-                time.sleep(min(3.0, 0.6 * (2**attempt)))
-        raise DataError(f"东方财富接口请求失败：{last_error}") from last_error
+                    network_failed = network_failed or not isinstance(exc, DataError)
+                    self._discard_connection()
+            if attempt + 1 < self.attempts and time.monotonic() < deadline:
+                time.sleep(min(.6*(2**attempt), max(0., deadline-time.monotonic())))
+        if network_failed:
+            with self._network_lock:
+                if started >= self._last_good_request:
+                    self._network_failures += 1
+                    if self._network_failures >= 3:
+                        delay = min(300., 30.*2**min(self._network_failures-3, 4))
+                        self._retry_after = max(self._retry_after, time.monotonic()+delay)
+        raise DataError(f"东方财富日K/分钟K获取失败：{readable_error(last_error or DataError('空响应'))}") from last_error
 
 
 class BaoStockProvider:

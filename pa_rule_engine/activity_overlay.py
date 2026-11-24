@@ -1,0 +1,388 @@
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass
+from datetime import date, datetime
+from typing import Mapping, Sequence
+
+from .data import FetchResult
+from .universe import EquitySnapshot
+
+
+ACTIVITY_ANNUAL_WINDOW = 252
+ACTIVITY_RECENT_WINDOW = 22
+ACTIVITY_ANNUAL_LIMIT_UPS = 6
+ACTIVITY_RECENT_LIMIT_UPS = 1
+ACTIVITY_HEAT_TOP_N = 400
+ACTIVITY_BASE_MULTIPLIER = 1.75
+ACTIVITY_HOT_MULTIPLIER = 1.60
+ACTIVITY_PEER_CONFIRMED_MULTIPLIER = 2.00
+ACTIVITY_STRONG_BULL_MULTIPLIER = 1.10
+ACTIVITY_MAX_MULTIPLIER = 2.20
+ACTIVITY_PEER_LOOKBACK = 60
+ACTIVITY_PEER_COUNT = 30
+ACTIVITY_PEER_MIN_CORRELATION = 0.25
+ACTIVITY_PEER_MIN_MEDIAN_RETURN20_PCT = 0.0
+ACTIVITY_PEER_MIN_BREADTH = 0.70
+VOLUME_SURGE_BASELINE_DAYS = 20
+VOLUME_SURGE_RECENT_DAYS = 7
+VOLUME_SURGE_MULTIPLE = 1.75
+VOLUME_SURGE_MINIMUM_DAYS = 1
+VOLUME_SURGE_SIZING_MULTIPLIER = 1.75
+COMBINED_SIZING_MAX_MULTIPLIER = (
+    ACTIVITY_MAX_MULTIPLIER * VOLUME_SURGE_SIZING_MULTIPLIER
+)
+
+
+@dataclass(frozen=True)
+class ActivityOverlay:
+    symbol: str
+    as_of: str
+    annual_limit_ups: int
+    recent_limit_ups: int
+    heat_rank: int
+    history_days: int
+    annual_history_complete: bool
+    matched_conditions: int
+    hot: bool
+    sizing_multiplier: float
+    volume_surge: bool
+    volume_surge_max_ratio: float
+    volume_surge_days: int
+    volume_baseline_days: int
+    volume_recent_days: int
+    volume_surge_threshold: float
+    volume_sizing_multiplier: float
+    label: str
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class PeerStrength:
+    symbol: str
+    as_of: str
+    peer_count: int
+    median_return20_pct: float
+    breadth_above_ma20: float
+    confirmed: bool
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+def compute_activity_overlays(
+    snapshots: Sequence[EquitySnapshot],
+    fetches: Mapping[str, FetchResult],
+    *,
+    as_of: date | datetime | None = None,
+) -> dict[str, ActivityOverlay]:
+    """Compute the frozen T-1 activity sizing rule from closed daily bars.
+
+    ``as_of`` is the signal bar date.  Orders created from that close can only
+    execute in a later session, so no execution-day data enters the score.
+    Missing annual history is handled conservatively: six observed limit-ups
+    are sufficient proof, while fewer than six remain unknown rather than being
+    treated as a complete 252-day sample.
+    """
+
+    cutoff = as_of.date() if isinstance(as_of, datetime) else as_of
+    snapshot_map = {item.symbol: item for item in snapshots}
+    rows: dict[str, dict[str, object]] = {}
+    reference_date = cutoff
+    if reference_date is None:
+        latest_dates = [
+            bar.time.date()
+            for fetched in fetches.values()
+            for bar in fetched.bars[-1:]
+            if bar.closed
+        ]
+        reference_date = max(latest_dates) if latest_dates else date.min
+
+    for symbol, fetched in fetches.items():
+        snapshot = snapshot_map.get(symbol)
+        if snapshot is None:
+            continue
+        bars = tuple(
+            sorted(
+                (
+                    bar
+                    for bar in fetched.bars
+                    if bar.closed and bar.time.date() <= reference_date
+                ),
+                key=lambda bar: bar.time,
+            )
+        )
+        if len(bars) < 22 or bars[-1].time.date() != reference_date:
+            continue
+        flags = [
+            _is_limit_up(symbol, previous.close, current.close, current.time.date())
+            for previous, current in zip(bars, bars[1:])
+        ]
+        annual_flags = flags[-ACTIVITY_ANNUAL_WINDOW:]
+        recent_flags = flags[-ACTIVITY_RECENT_WINDOW:]
+        amounts = [max(0.0, float(bar.amount)) for bar in bars[-20:]]
+        mean_amount = sum(amounts) / len(amounts) if amounts else 0.0
+        latest_amount = max(0.0, float(bars[-1].amount))
+        volumes = [max(0.0, float(bar.volume)) for bar in bars[-VOLUME_SURGE_BASELINE_DAYS:]]
+        valid_volumes = [value for value in volumes if math.isfinite(value) and value > 0]
+        volume_average = (
+            sum(valid_volumes) / len(valid_volumes)
+            if len(valid_volumes) >= math.ceil(VOLUME_SURGE_BASELINE_DAYS * 0.80)
+            else 0.0
+        )
+        recent_volumes = volumes[-VOLUME_SURGE_RECENT_DAYS:]
+        volume_ratios = (
+            [value / volume_average for value in recent_volumes]
+            if volume_average > 0 and len(recent_volumes) == VOLUME_SURGE_RECENT_DAYS
+            else []
+        )
+        volume_surge_days = sum(
+            ratio >= VOLUME_SURGE_MULTIPLE for ratio in volume_ratios
+        )
+        cap = float(snapshot.market_cap or snapshot.float_market_cap or 0.0)
+        move5 = (
+            abs(float(bars[-1].close) / float(bars[-6].close) - 1.0)
+            if len(bars) >= 6 and float(bars[-6].close) > 0
+            else 0.0
+        )
+        rows[symbol] = {
+            "annual": sum(annual_flags),
+            "recent": sum(recent_flags),
+            "history_days": len(flags),
+            "amount": latest_amount,
+            "turnover": latest_amount / cap if cap > 0 else 0.0,
+            "amount_ratio": latest_amount / mean_amount if mean_amount > 0 else 0.0,
+            "move5": move5,
+            "volume_surge": volume_surge_days >= VOLUME_SURGE_MINIMUM_DAYS,
+            "volume_surge_days": volume_surge_days,
+            "volume_surge_max_ratio": max(volume_ratios, default=0.0),
+        }
+
+    if not rows:
+        return {}
+    valid_symbols = list(rows)
+    amount_pct = _percentiles(
+        valid_symbols,
+        {symbol: math.log1p(float(rows[symbol]["amount"])) for symbol in valid_symbols},
+    )
+    turnover_pct = _percentiles(
+        valid_symbols,
+        {symbol: float(rows[symbol]["turnover"]) for symbol in valid_symbols},
+    )
+    ratio_pct = _percentiles(
+        valid_symbols,
+        {symbol: float(rows[symbol]["amount_ratio"]) for symbol in valid_symbols},
+    )
+    move_pct = _percentiles(
+        valid_symbols,
+        {symbol: float(rows[symbol]["move5"]) for symbol in valid_symbols},
+    )
+    recent_pct = _percentiles(
+        valid_symbols,
+        {symbol: float(rows[symbol]["recent"]) for symbol in valid_symbols},
+    )
+    heat_scores = {
+        symbol: (
+            0.35 * amount_pct[symbol]
+            + 0.25 * turnover_pct[symbol]
+            + 0.20 * ratio_pct[symbol]
+            + 0.10 * move_pct[symbol]
+            + 0.10 * recent_pct[symbol]
+        )
+        for symbol in valid_symbols
+    }
+    ranked = sorted(valid_symbols, key=lambda symbol: heat_scores[symbol], reverse=True)
+    heat_ranks = {symbol: index for index, symbol in enumerate(ranked, 1)}
+
+    output: dict[str, ActivityOverlay] = {}
+    for symbol, row in rows.items():
+        annual = int(row["annual"])
+        recent = int(row["recent"])
+        history_days = int(row["history_days"])
+        rank = int(heat_ranks[symbol])
+        annual_ok = annual >= ACTIVITY_ANNUAL_LIMIT_UPS
+        recent_ok = recent >= ACTIVITY_RECENT_LIMIT_UPS
+        heat_ok = rank <= ACTIVITY_HEAT_TOP_N
+        # The validated production candidate deliberately does not use the
+        # synthetic heat rank as a historical truth.  A stock is persistently
+        # active only when both the annual and recent limit-up conditions hold.
+        matched = sum((annual_ok, recent_ok))
+        hot = annual_ok and recent_ok
+        multiplier = ACTIVITY_HOT_MULTIPLIER if hot else ACTIVITY_BASE_MULTIPLIER
+        output[symbol] = ActivityOverlay(
+            symbol=symbol,
+            as_of=reference_date.isoformat(),
+            annual_limit_ups=annual,
+            recent_limit_ups=recent,
+            heat_rank=rank,
+            history_days=history_days,
+            annual_history_complete=history_days >= ACTIVITY_ANNUAL_WINDOW,
+            matched_conditions=matched,
+            hot=hot,
+            sizing_multiplier=multiplier,
+            volume_surge=bool(row["volume_surge"]),
+            volume_surge_max_ratio=round(float(row["volume_surge_max_ratio"]), 4),
+            volume_surge_days=int(row["volume_surge_days"]),
+            volume_baseline_days=VOLUME_SURGE_BASELINE_DAYS,
+            volume_recent_days=VOLUME_SURGE_RECENT_DAYS,
+            volume_surge_threshold=VOLUME_SURGE_MULTIPLE,
+            volume_sizing_multiplier=VOLUME_SURGE_SIZING_MULTIPLIER,
+            label=(
+                f"持续活跃（{matched}/2）"
+                if hot
+                else f"普通信号（{matched}/2）"
+            ),
+        )
+    return output
+
+
+def needs_extended_annual_history(overlay: ActivityOverlay) -> bool:
+    """Whether older bars could still change this symbol from base to hot."""
+
+    if overlay.hot or overlay.annual_history_complete:
+        return False
+    return bool(
+        overlay.recent_limit_ups >= ACTIVITY_RECENT_LIMIT_UPS
+        and overlay.annual_limit_ups < ACTIVITY_ANNUAL_LIMIT_UPS
+    )
+
+
+def compute_peer_strength(
+    fetches: Mapping[str, FetchResult],
+    candidate_symbols: Sequence[str],
+    *,
+    as_of: date | datetime | None = None,
+) -> dict[str, PeerStrength]:
+    """Confirm activity with a point-in-time co-moving industry/theme proxy.
+
+    For an order generated after T closes, only bars through T are used.  Each
+    candidate's 30 most-correlated peers over the preceding 60 returns are
+    treated as its contemporaneous industry/theme group.  This is the same
+    leakage-safe proxy validated by the research backtest; it is not presented
+    as an official industry classification.
+    """
+
+    cutoff = as_of.date() if isinstance(as_of, datetime) else as_of
+    rows: dict[str, dict[str, object]] = {}
+    for symbol, fetched in fetches.items():
+        bars = tuple(
+            sorted(
+                (
+                    bar
+                    for bar in fetched.bars
+                    if bar.closed and (cutoff is None or bar.time.date() <= cutoff)
+                ),
+                key=lambda bar: bar.time,
+            )
+        )
+        if len(bars) < ACTIVITY_PEER_LOOKBACK + 1:
+            continue
+        sample = bars[-(ACTIVITY_PEER_LOOKBACK + 1) :]
+        returns = {
+            current.time.date(): float(current.close) / float(previous.close) - 1.0
+            for previous, current in zip(sample, sample[1:])
+            if float(previous.close) > 0 and float(current.close) > 0
+        }
+        closes = [float(bar.close) for bar in bars]
+        if len(returns) < 40 or len(closes) < 21 or min(closes[-21:]) <= 0:
+            continue
+        ma20 = sum(closes[-20:]) / 20.0
+        rows[str(symbol)] = {
+            "returns": returns,
+            "return20_pct": (closes[-1] / closes[-21] - 1.0) * 100.0,
+            "above_ma20": closes[-1] >= ma20,
+        }
+
+    reference_date = cutoff
+    if reference_date is None:
+        latest = [
+            max(values["returns"])  # type: ignore[arg-type]
+            for values in rows.values()
+            if values.get("returns")
+        ]
+        reference_date = max(latest) if latest else date.min
+    output: dict[str, PeerStrength] = {}
+    for symbol in dict.fromkeys(str(item) for item in candidate_symbols):
+        candidate = rows.get(symbol)
+        correlations: list[tuple[float, str]] = []
+        if candidate is not None:
+            candidate_returns = candidate["returns"]
+            for peer_symbol, peer in rows.items():
+                if peer_symbol == symbol:
+                    continue
+                peer_returns = peer["returns"]
+                common = sorted(set(candidate_returns) & set(peer_returns))  # type: ignore[arg-type]
+                if len(common) < 40:
+                    continue
+                correlation = _correlation(
+                    [candidate_returns[current] for current in common],  # type: ignore[index]
+                    [peer_returns[current] for current in common],  # type: ignore[index]
+                )
+                if math.isfinite(correlation) and correlation >= ACTIVITY_PEER_MIN_CORRELATION:
+                    correlations.append((correlation, peer_symbol))
+        correlations.sort(reverse=True)
+        peers = [rows[item] for _correlation_value, item in correlations[:ACTIVITY_PEER_COUNT]]
+        peer_returns20 = [float(item["return20_pct"]) for item in peers]
+        median20 = _median(peer_returns20)
+        breadth = (
+            sum(bool(item["above_ma20"]) for item in peers) / len(peers)
+            if peers
+            else 0.0
+        )
+        confirmed = bool(
+            len(peers) >= 10
+            and median20 >= ACTIVITY_PEER_MIN_MEDIAN_RETURN20_PCT
+            and breadth >= ACTIVITY_PEER_MIN_BREADTH
+        )
+        output[symbol] = PeerStrength(
+            symbol=symbol,
+            as_of=reference_date.isoformat(),
+            peer_count=len(peers),
+            median_return20_pct=round(median20, 4),
+            breadth_above_ma20=round(breadth, 4),
+            confirmed=confirmed,
+        )
+    return output
+
+
+def _is_limit_up(symbol: str, previous: float, current: float, observed: date) -> bool:
+    if previous <= 0 or current <= 0:
+        return False
+    is_star = symbol.startswith(("688", "689"))
+    is_chinext_20 = symbol.startswith(("300", "301")) and observed >= date(2020, 8, 24)
+    lower, upper = (0.195, 0.22) if is_star or is_chinext_20 else (0.095, 0.12)
+    change = current / previous - 1.0
+    return lower <= change <= upper
+
+
+def _percentiles(symbols: Sequence[str], values: Mapping[str, float]) -> dict[str, float]:
+    if len(symbols) <= 1:
+        return {symbol: 0.0 for symbol in symbols}
+    ordered = sorted(symbols, key=lambda symbol: float(values.get(symbol, 0.0)))
+    denominator = float(len(ordered) - 1)
+    return {symbol: index / denominator for index, symbol in enumerate(ordered)}
+
+
+def _correlation(left: Sequence[float], right: Sequence[float]) -> float:
+    if len(left) != len(right) or len(left) < 2:
+        return math.nan
+    left_mean = sum(float(item) for item in left) / len(left)
+    right_mean = sum(float(item) for item in right) / len(right)
+    numerator = sum(
+        (float(a) - left_mean) * (float(b) - right_mean)
+        for a, b in zip(left, right)
+    )
+    left_scale = math.sqrt(sum((float(item) - left_mean) ** 2 for item in left))
+    right_scale = math.sqrt(sum((float(item) - right_mean) ** 2 for item in right))
+    denominator = left_scale * right_scale
+    return numerator / denominator if denominator > 0 else math.nan
+
+
+def _median(values: Sequence[float]) -> float:
+    ordered = sorted(float(item) for item in values if math.isfinite(float(item)))
+    if not ordered:
+        return math.nan
+    middle = len(ordered) // 2
+    return ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) / 2.0

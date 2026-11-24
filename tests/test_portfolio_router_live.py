@@ -13,6 +13,7 @@ from pa_rule_engine.portfolio_router import (
     TREND,
     CrossSectionMetrics,
     StrictSingleCashGateRouter,
+    new_board_trend_overlay_allowed,
 )
 
 
@@ -180,6 +181,34 @@ def test_fast_fade_overlay_does_not_block_broad_fast_market() -> None:
 
     assert result["route"] == FAST
     assert "environment_overlay" not in result
+
+
+def test_new_board_trend_overlay_uses_main_and_full_breadth() -> None:
+    allowed = CrossSectionMetrics(
+        **{
+            **_cross().to_dict(),
+            "breadth_above_ma20": 0.46,
+            "main_sample_size": 800,
+            "main_breadth_above_ma20": 0.44,
+        }
+    )
+    narrow_main = CrossSectionMetrics(
+        **{
+            **allowed.to_dict(),
+            "main_breadth_above_ma20": 0.29,
+        }
+    )
+    new_boards_lag = CrossSectionMetrics(
+        **{
+            **allowed.to_dict(),
+            "breadth_above_ma20": 0.41,
+            "main_breadth_above_ma20": 0.44,
+        }
+    )
+
+    assert new_board_trend_overlay_allowed(allowed)
+    assert not new_board_trend_overlay_allowed(narrow_main)
+    assert not new_board_trend_overlay_allowed(new_boards_lag)
 
 
 def test_strict_switch_sells_old_automatic_position_at_next_open(tmp_path) -> None:
