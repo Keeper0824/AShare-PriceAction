@@ -2,9 +2,12 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+import math
+import re
 
 from .config import RuleSettings
 from .models import Bar, MarketFeatures, StrategyCandidate, TradePlan
+from .universe import is_etf_symbol
 
 
 class Strategy(ABC):
@@ -557,13 +560,13 @@ def _trend_plan(
         fallback2=settings.trend_target2_r,
     )
     if side == "long":
-        entry = _round_up(bars[-1].high + tick, tick)
+        entry = max(tick, _round_up(bars[-1].high + tick, tick))
         raw_stop = min(b.low for b in recent)
         if settings.trend_stop_mode == "structure":
             supports = [level for level in f.support_levels if level < entry]
             if supports:
                 raw_stop = max(supports)
-        stop = _round_down(raw_stop - buffer, tick)
+        stop = max(tick, _round_down(raw_stop - buffer, tick))
         return _plan(
             side,
             "stop",
@@ -578,13 +581,13 @@ def _trend_plan(
             ),
             tick,
         )
-    entry = _round_down(bars[-1].low - tick, tick)
+    entry = max(tick, _round_down(bars[-1].low - tick, tick))
     raw_stop = max(b.high for b in recent)
     if settings.trend_stop_mode == "structure":
         resistances = [level for level in f.resistance_levels if level > entry]
         if resistances:
             raw_stop = min(resistances)
-    stop = _round_up(raw_stop + buffer, tick)
+    stop = max(tick, _round_up(raw_stop + buffer, tick))
     return _plan(
         side,
         "stop",
@@ -609,13 +612,19 @@ def _range_rotation_plan(
 ) -> TradePlan:
     tick = _tick_size(symbol)
     last = bars[-1]
-    entry = _round_down(
-        min(last.close, max(f.range_low + 0.08 * f.atr14, last.close - 0.12 * f.atr14)),
+    entry = max(
         tick,
+        _round_down(
+            min(last.close, max(f.range_low + 0.08 * f.atr14, last.close - 0.12 * f.atr14)),
+            tick,
+        ),
     )
-    stop = _round_down(
-        min(f.range_low, last.low) - max(0.25, settings.stop_atr_buffer) * f.atr14,
+    stop = max(
         tick,
+        _round_down(
+            min(f.range_low, last.low) - max(0.25, settings.stop_atr_buffer) * f.atr14,
+            tick,
+        ),
     )
     risk = max(tick, entry - stop)
     midpoint = (f.range_low + f.range_high) / 2.0
@@ -642,12 +651,12 @@ def _leader_breakout_plan(
 ) -> TradePlan:
     tick = _tick_size(symbol)
     last = bars[-1]
-    entry = _round_up(last.high + tick, tick)
+    entry = max(tick, _round_up(last.high + tick, tick))
     if f.breakout_up:
         raw_stop = max(f.range_high - 0.30 * f.atr14, last.low - 0.15 * f.atr14)
     else:
         raw_stop = min(bar.low for bar in bars[-2:]) - 0.15 * f.atr14
-    stop = _round_down(raw_stop, tick)
+    stop = max(tick, _round_down(raw_stop, tick))
     return _plan(
         "long",
         "stop",
@@ -695,18 +704,27 @@ def _plan(
     invalidation: str,
     tick: float,
 ) -> TradePlan:
+    decimals = 3 if tick < 0.01 else 2
+    entry = max(tick, entry)
+    stop = max(tick, stop)
     risk = entry - stop if side == "long" else stop - entry
     if risk <= tick * 0.5:
-        risk = tick
-        stop = entry - tick if side == "long" else entry + tick
+        if side == "long":
+            if entry - tick < tick - 1e-9:
+                entry = round(tick * 2, decimals)
+            stop = round(max(tick, entry - tick), decimals)
+            risk = entry - stop
+        else:
+            stop = round(entry + tick, decimals)
+            risk = stop - entry
     reward_r1 = max(0.0, reward_r1)
     reward_r2 = max(reward_r1, reward_r2)
     if side == "long":
-        target1 = _round_up(entry + reward_r1 * risk, tick)
-        target2 = _round_up(entry + reward_r2 * risk, tick)
+        target1 = max(tick, _round_up(entry + reward_r1 * risk, tick))
+        target2 = max(tick, _round_up(entry + reward_r2 * risk, tick))
     else:
-        target1 = _round_down(entry - reward_r1 * risk, tick)
-        target2 = _round_down(entry - reward_r2 * risk, tick)
+        target1 = max(tick, _round_down(entry - reward_r1 * risk, tick))
+        target2 = max(tick, _round_down(entry - reward_r2 * risk, tick))
     actual_r1 = abs(target1 - entry) / risk
     actual_r2 = abs(target2 - entry) / risk
     return TradePlan(
@@ -723,18 +741,20 @@ def _plan(
     )
 
 
+_ETF_TICK_PREFIXES = ("15", "16", "50", "51", "56", "58")
+
+
 def _tick_size(symbol: str) -> float:
-    code = symbol[-6:]
-    return 0.001 if code.startswith(("1", "5")) else 0.01
+    return 0.001 if is_etf_symbol(symbol) else 0.01
 
 
 def _round_up(value: float, tick: float) -> float:
-    units = int(value / tick + 0.999999999)
+    units = math.ceil(value / tick - 1e-9)
     return round(units * tick, 3 if tick < 0.01 else 2)
 
 
 def _round_down(value: float, tick: float) -> float:
-    units = int(value / tick + 1e-9)
+    units = math.floor(value / tick + 1e-9)
     return round(units * tick, 3 if tick < 0.01 else 2)
 
 

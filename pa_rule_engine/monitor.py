@@ -40,19 +40,28 @@ class MarketMonitor:
                 for index, symbol in enumerate(symbols):
                     try:
                         main = self.service.fetch_main(symbol, timeframe=tf)
-                        if not main.bars:
+                        closed_bars = [
+                            b for b in (main.bars or ()) if getattr(b, "closed", True)
+                        ]
+                        if not closed_bars:
                             continue
-                        bar_time = main.bars[-1].time
-                        if self._last_bar.get(main.symbol) == bar_time:
+                        bar_time = max(b.time for b in closed_bars)
+                        track_key = main.qualified_symbol or main.symbol or symbol
+                        prev_bar = self._last_bar.get(track_key)
+                        if prev_bar is not None and bar_time <= prev_bar:
                             continue
                         result = self.service.analyze_fetch(main, use_confirmation=True)
                         # Mark the bar handled only after the full analysis
                         # succeeds; transient HTF/network failures should retry.
-                        self._last_bar[main.symbol] = bar_time
+                        self._last_bar[track_key] = bar_time
                         updated.append(result)
                         print_result(result, verbose=False)
-                        write_analysis_report(result, self.config.reports_dir)
-                        self._alert_if_new(result)
+                        write_analysis_report(
+                            result,
+                            self.config.reports_dir,
+                            file_symbol=track_key,
+                        )
+                        self._alert_if_new(result, track_key=track_key)
                     except Exception as exc:  # noqa: BLE001
                         errors.append((symbol, exc))
                     if index + 1 < len(symbols):
@@ -68,15 +77,16 @@ class MarketMonitor:
         except KeyboardInterrupt:
             print("\n规则雷达已停止。")
 
-    def _alert_if_new(self, result) -> None:
+    def _alert_if_new(self, result, *, track_key: str | None = None) -> None:
+        alert_key = track_key or result.symbol
         if not result.opportunity or not result.primary.plan:
-            self._last_alert.pop(result.symbol, None)
+            self._last_alert.pop(alert_key, None)
             return
         plan = result.primary.plan
         signature = (result.primary.strategy, plan.direction, plan.entry)
-        if self._last_alert.get(result.symbol) == signature:
+        if self._last_alert.get(alert_key) == signature:
             return
-        self._last_alert[result.symbol] = signature
+        self._last_alert[alert_key] = signature
         print(
             f"\n>>> 新下单候选：{result.symbol} {result.name} "
             f"{'做多' if plan.direction == 'long' else '做空'} "

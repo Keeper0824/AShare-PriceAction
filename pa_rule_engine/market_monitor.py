@@ -4,7 +4,7 @@ import time
 from datetime import datetime
 
 from .config import AppConfig
-from .market import MarketScanResult, MarketWideScanner
+from .market import MarketScanResult, MarketWideScanner, _validate_positive_int
 from .report import print_market_scan, write_market_scan_report
 
 
@@ -26,8 +26,19 @@ class MarketWideMonitor:
         max_cycles: int | None = None,
     ) -> None:
         tf = timeframe or self.config.market_scan.timeframe
-        top = top_n or self.config.market_scan.top_n
-        interval = interval_seconds or self.config.market_scan.interval_seconds
+        top = _validate_positive_int(
+            "top_n", self.config.market_scan.top_n if top_n is None else top_n
+        )
+        interval = _validate_positive_int(
+            "interval_seconds",
+            self.config.market_scan.interval_seconds
+            if interval_seconds is None
+            else interval_seconds,
+        )
+        if workers is not None:
+            workers = _validate_positive_int("workers", workers)
+        if max_symbols is not None:
+            max_symbols = _validate_positive_int("max_symbols", max_symbols)
         print(
             f"全主板循环雷达启动：周期={tf}，Top {top}，检查间隔={interval}s。"
         )
@@ -50,7 +61,12 @@ class MarketWideMonitor:
                             result = self._scan(tf, top, workers, max_symbols, cycle)
                     else:
                         result = self._scan(tf, top, workers, max_symbols, cycle)
-                    if result is not None:
+                    if (
+                        result is not None
+                        and result.bar_time is not None
+                        and result.universe_size > 0
+                        and (result.analyzed / result.universe_size) >= 0.95
+                    ):
                         self._last_bar = result.bar_time
                 except Exception as exc:  # noqa: BLE001
                     print(f"[{datetime.now():%H:%M:%S}] 本轮失败：{exc}；到下一检查点自动重试。")

@@ -1,3 +1,17 @@
+# PA Rule Engine 工程分支
+
+[精简运行版与启动步骤](https://github.com/Keeper0824/PA_Rule_Engine/tree/release) 位于 release 分支。工程分支保留历史工具、测试与研究资料。下方原有说明仅作历史参考，当前启动方式请参阅运行版说明。
+
+使用 Python 3.11 或更高版本，安装 requirements.txt 后运行以下命令。
+
+```powershell
+python run.py dashboard --host 127.0.0.1 --port 8669
+```
+
+仓库示例配置使用空自选池。升级前请单独保存已有的 config.json 和 data 目录。请勿提交个人配置和交易记录。
+
+---
+
 # PA Rule Engine
 
 这是一个只在本机运行的 A 股规则扫描与模拟交易平台。当前生产版本只保留“自动总策略（严格单策略切换 + 弱势门）”及它的五个子策略，不连接真实券商，也不会发送实盘委托。

@@ -2,12 +2,91 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import replace
-from datetime import datetime
+from datetime import date, datetime, time as dt_time
+from zoneinfo import ZoneInfo
 
 from .config import RuleSettings
 from .features import compute_features
 from .models import AnalysisResult, Bar, StrategyCandidate
+from .realtime import cn_now_naive
 from .rules import STRATEGY_REGISTRY
+
+_CN_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _to_cn_naive(dt: datetime) -> datetime:
+    if not isinstance(dt, datetime):
+        raise TypeError(f"无效K线时间类型：{type(dt).__name__}")
+    if dt.tzinfo is not None and dt.utcoffset() is not None:
+        return dt.astimezone(_CN_TZ).replace(tzinfo=None)
+    return dt
+
+
+def _is_daily_series(bars: Sequence[Bar]) -> bool:
+    if not bars:
+        return False
+    distinct_dates = {_to_cn_naive(bar.time).date() for bar in bars}
+    return len(distinct_dates) / len(bars) >= 0.50
+
+
+def _normalize_bars(bars: Sequence[Bar], *, daily: bool) -> tuple[Bar, ...]:
+    ordered = sorted(
+        (bar for bar in bars if bar.closed),
+        key=lambda bar: _to_cn_naive(bar.time),
+    )
+    by_ts: dict[datetime, Bar] = {}
+    for bar in ordered:
+        by_ts[_to_cn_naive(bar.time)] = bar
+    dedup_ts = list(by_ts.values())
+    if daily and _is_daily_series(dedup_ts):
+        by_day: dict[date, Bar] = {}
+        for bar in dedup_ts:
+            by_day[_to_cn_naive(bar.time).date()] = bar
+        return tuple(by_day.values())
+    return tuple(dedup_ts)
+
+
+def _prepare_higher_bars(
+    higher_bars: Sequence[Bar],
+    *,
+    main_last_ts: datetime,
+    main_is_daily: bool,
+) -> tuple[Bar, ...]:
+    ordered = sorted(
+        (bar for bar in higher_bars if bar.closed),
+        key=lambda bar: _to_cn_naive(bar.time),
+    )
+    if not ordered:
+        return ()
+    by_ts: dict[datetime, Bar] = {}
+    for bar in ordered:
+        by_ts[_to_cn_naive(bar.time)] = bar
+    dedup_ts = list(by_ts.values())
+    higher_is_daily = _is_daily_series(dedup_ts)
+    if higher_is_daily:
+        by_day: dict[date, Bar] = {}
+        for bar in dedup_ts:
+            by_day[_to_cn_naive(bar.time).date()] = bar
+        dedup_bars = list(by_day.values())
+    else:
+        dedup_bars = dedup_ts
+
+    main_date = main_last_ts.date()
+    main_time = main_last_ts.time()
+    clipped: list[Bar] = []
+    for bar in dedup_bars:
+        bts = _to_cn_naive(bar.time)
+        if bts > main_last_ts:
+            continue
+        if (
+            not main_is_daily
+            and higher_is_daily
+            and bts.date() == main_date
+            and main_time < dt_time(15, 0)
+        ):
+            continue
+        clipped.append(bar)
+    return tuple(clipped)
 
 
 class RuleEngine:
@@ -24,13 +103,21 @@ class RuleEngine:
         higher_bars: Sequence[Bar] | None = None,
         source: str = "eastmoney",
     ) -> AnalysisResult:
-        features = compute_features(bars, self.settings)
+        main_is_daily = str(timeframe or "").strip().lower() == "1d"
+        clean_bars = _normalize_bars(bars, daily=main_is_daily)
+        features = compute_features(clean_bars, self.settings)
         higher = None
         warnings: list[str] = []
         if higher_bars:
             try:
-                higher = compute_features(higher_bars, self.settings)
-            except ValueError as exc:
+                main_last_ts = _to_cn_naive(clean_bars[-1].time)
+                clean_higher = _prepare_higher_bars(
+                    higher_bars,
+                    main_last_ts=main_last_ts,
+                    main_is_daily=main_is_daily,
+                )
+                higher = compute_features(clean_higher, self.settings)
+            except (ValueError, TypeError) as exc:
                 warnings.append(f"高周期确认不可用：{exc}")
 
         candidates: list[StrategyCandidate] = []
@@ -42,7 +129,7 @@ class RuleEngine:
             candidates.append(
                 strategy.evaluate(
                     symbol=symbol,
-                    bars=bars,
+                    bars=clean_bars,
                     features=features,
                     higher=higher,
                     settings=self.settings,
@@ -75,7 +162,7 @@ class RuleEngine:
             symbol=symbol,
             name=name,
             timeframe=timeframe,
-            analyzed_at=datetime.now(),
+            analyzed_at=cn_now_naive(datetime),
             bar_time=features.last_time,
             features=features,
             candidates=tuple(candidates),

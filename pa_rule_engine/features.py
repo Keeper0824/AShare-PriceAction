@@ -1,17 +1,41 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import date, datetime
+import math
+from zoneinfo import ZoneInfo
 
 from .config import RuleSettings
 from .indicators import atr, ema, overlap_ratio, safe_mean
 from .models import Bar, Direction, MarketFeatures, Swing
 
+_CN_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _to_cn_naive(dt: datetime) -> datetime:
+    if dt.tzinfo is not None and dt.utcoffset() is not None:
+        return dt.astimezone(_CN_TZ).replace(tzinfo=None)
+    return dt
+
 
 def compute_features(bars: Sequence[Bar], settings: RuleSettings) -> MarketFeatures:
-    clean = [bar for bar in bars if bar.closed]
+    ordered = sorted(
+        (bar for bar in bars if bar.closed),
+        key=lambda bar: _to_cn_naive(bar.time),
+    )
+    by_ts: dict[datetime, Bar] = {}
+    for bar in ordered:
+        by_ts[_to_cn_naive(bar.time)] = bar
+    clean = list(by_ts.values())
+    if clean:
+        distinct_dates = {_to_cn_naive(bar.time).date() for bar in clean}
+        if len(distinct_dates) >= 10 and len(distinct_dates) / len(clean) >= 0.50:
+            by_day: dict[date, Bar] = {}
+            for bar in clean:
+                by_day[_to_cn_naive(bar.time).date()] = bar
+            clean = list(by_day.values())
     if len(clean) < settings.min_bars:
         raise ValueError(f"至少需要 {settings.min_bars} 根已收盘K线，当前只有 {len(clean)} 根")
-    clean = sorted(clean, key=lambda bar: bar.time)
     for bar in clean:
         bar.validate()
 
@@ -20,12 +44,14 @@ def compute_features(bars: Sequence[Bar], settings: RuleSettings) -> MarketFeatu
     ema50_values = ema(closes, 50)
     atr_values = atr(clean, 14)
     atr_now = atr_values[-1]
-    if atr_now <= 0:
+    if not math.isfinite(atr_now) or atr_now <= 0:
         raise ValueError("ATR 无法计算或为零")
 
     last = clean[-1]
     ema20_now = ema20_values[-1]
     ema50_now = ema50_values[-1]
+    if not (math.isfinite(ema20_now) and math.isfinite(ema50_now)):
+        raise ValueError("均线包含非有限数值")
     slope_span = min(6, len(clean) - 1)
     ema20_slope = (ema20_now - ema20_values[-1 - slope_span]) / atr_now
     ema50_slope = (ema50_now - ema50_values[-1 - slope_span]) / atr_now
@@ -366,22 +392,36 @@ def _signal_quality(
     volume_ratio: float = 1.0,
     use_volume_factor: bool = False,
 ) -> int:
-    if bar.range <= 0:
+    if not all(
+        math.isfinite(v)
+        for v in (bar.open, bar.high, bar.low, bar.close, atr_now)
+    ):
         return 0
-    body_ratio = bar.body / bar.range
-    close_loc = (bar.close - bar.low) / bar.range
+    if atr_now <= 0:
+        return 0
+    bar_range = bar.range
+    if not math.isfinite(bar_range) or bar_range <= 0:
+        return 0
+    body_ratio = bar.body / bar_range
+    close_loc = (bar.close - bar.low) / bar_range
+    range_atr = bar_range / atr_now
+    if not (
+        math.isfinite(body_ratio)
+        and math.isfinite(close_loc)
+        and math.isfinite(range_atr)
+    ):
+        return 0
     direction_ok = bar.is_bull if side == "long" else bar.is_bear
     extreme_close = close_loc if side == "long" else 1.0 - close_loc
     score = 20
     score += int(30 * body_ratio)
     score += int(30 * extreme_close)
     score += 15 if direction_ok else -20
-    range_atr = bar.range / atr_now
     if 0.45 <= range_atr <= 1.35:
         score += 10
     elif range_atr > 1.8:
         score -= 20
-    if use_volume_factor:
+    if use_volume_factor and math.isfinite(volume_ratio):
         if direction_ok:
             if volume_ratio >= 1.3:
                 score += 18

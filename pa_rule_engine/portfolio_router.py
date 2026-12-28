@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import math
+import unicodedata
+from collections import Counter
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from datetime import date, datetime
@@ -8,11 +10,13 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from .data import FetchResult
 from .models import Bar
-from .universe import EquitySnapshot
+from .regulatory_guard import evaluate_regulatory_guard
+from .universe import EquitySnapshot, _bare_symbol_code, _to_cn_naive, is_main_board_symbol
 
 
 STRICT_CASH_GATE_PROFILE = "strict_single_cash_gate_405"
 CASH = "cash"
+BEAR_CASH_SLEEVE = "bear_cash_sleeve"
 CROWDING = "crowding_momentum"
 SMALL_REVERSAL = "small_cap_reversal"
 TREND = "trend_pullback"
@@ -24,6 +28,15 @@ ROUTER_HISTORY_REPLAY_DAYS = 20
 NEW_BOARD_TREND_POSITION_SCALE = 0.25
 NEW_BOARD_TREND_MAIN_BREADTH_MIN = 0.30
 NEW_BOARD_TREND_BREADTH_DELTA_MIN = 0.0
+
+# Purified small_cap_reversal v3.0 (358-delisted-verified, zero survivorship bias):
+SMALL_CAP_MIN_PRICE = 3.0
+SMALL_CAP_MAX_PRICE = 100.0
+SMALL_CAP_MIN_AMOUNT20 = 50_000_000.0
+SMALL_CAP_RET5_MIN = -0.25
+SMALL_CAP_BAND_LO_PCT = 0.02
+SMALL_CAP_BAND_HI_PCT = 0.12
+SMALL_CAP_POOL_SIZE = 15
 
 
 @dataclass(frozen=True)
@@ -40,7 +53,7 @@ class FrozenRouterParameters:
     cash_ma_gap_max_pct: float = -2.0
     cash_return20_max_pct: float = 8.0
     cash_breadth_max: float = 1.0
-    cash_confirmation_days: int = 5
+    cash_confirmation_days: int = 4
     fast_exhaustion_return20_min_pct: float = 9.0
     fast_exhaustion_breadth_min: float = 0.65
     fast_exhaustion_small_edge_max_pct: float = -5.0
@@ -48,6 +61,7 @@ class FrozenRouterParameters:
     fast_fade_return20_min_pct: float = 4.0
     fast_fade_breadth_max: float = 0.50
     fast_fade_small_edge_max_pct: float = -4.0
+    trend_mismatch_enabled: bool = False
     trend_mismatch_return20_max_pct: float = -2.0
     trend_mismatch_breadth_max: float = 0.40
     trend_mismatch_small_edge_min_pct: float = 2.0
@@ -75,6 +89,47 @@ class CrossSectionMetrics:
         return asdict(self)
 
 
+def _finite_pos(value: Any) -> float:
+    if isinstance(value, bool) or value is None:
+        return 0.0
+    try:
+        val = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return val if (math.isfinite(val) and val > 0.0) else 0.0
+
+
+def _safe_finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        val = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _safe_nonneg_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None or value == "":
+        return default
+    try:
+        if isinstance(value, int):
+            return max(0, value)
+        fv = float(value)
+        if not math.isfinite(fv):
+            return default
+        return max(0, int(fv))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _norm_symbol(symbol: Any) -> str:
+    text = str(symbol or "").strip()
+    if not text:
+        return ""
+    return _bare_symbol_code(text) or text
+
+
 def compute_cross_section_metrics(
     snapshots: Sequence[EquitySnapshot],
     fetches: Mapping[str, FetchResult],
@@ -87,52 +142,109 @@ def compute_cross_section_metrics(
     do not have enough aligned history are excluded instead of forward-filled.
     """
 
-    cutoff = as_of.date() if isinstance(as_of, datetime) else as_of
-    snapshot_map = {item.symbol: item for item in snapshots}
-    rows: list[dict[str, Any]] = []
+    cutoff = _to_cn_naive(as_of).date() if isinstance(as_of, datetime) else as_of
+    snapshot_map: dict[str, EquitySnapshot] = {}
+    for item in snapshots:
+        raw_s = str(item.symbol or "").strip()
+        if raw_s:
+            snapshot_map[raw_s] = item
+            ns = _norm_symbol(raw_s)
+            if ns and ns not in snapshot_map:
+                snapshot_map[ns] = item
+    prepared: list[tuple[str, EquitySnapshot, tuple[Bar, ...], float]] = []
+    latest_dates: Counter[date] = Counter()
+    seen_norm_syms: set[str] = set()
     for symbol, fetched in fetches.items():
-        all_bars = tuple(
-            sorted((bar for bar in fetched.bars if bar.closed), key=lambda bar: bar.time)
+        norm_s = _norm_symbol(symbol)
+        if not norm_s or norm_s in seen_norm_syms:
+            continue
+        snapshot = snapshot_map.get(str(symbol).strip()) or snapshot_map.get(norm_s)
+        if snapshot is None:
+            continue
+        seen_norm_syms.add(norm_s)
+        ordered_all = sorted(
+            (bar for bar in fetched.bars if bar.closed),
+            key=lambda bar: _to_cn_naive(bar.time),
         )
+        dedup_all: dict[date, Bar] = {}
+        for bar in ordered_all:
+            dedup_all[_to_cn_naive(bar.time).date()] = bar
+        all_bars = tuple(dedup_all.values())
         bars = tuple(
             bar
             for bar in all_bars
-            if cutoff is None or bar.time.date() <= cutoff
+            if cutoff is None or _to_cn_naive(bar.time).date() <= cutoff
         )
-        latest_reference_close = (
-            float(all_bars[-1].close) if all_bars else 0.0
-        )
-        snapshot = snapshot_map.get(symbol)
-        if snapshot is None or len(bars) < 60:
+        if len(bars) < 60:
             continue
+        latest_reference_close = _finite_pos(all_bars[-1].close) if all_bars else 0.0
+        latest_dates[_to_cn_naive(bars[-1].time).date()] += 1
+        prepared.append((norm_s, snapshot, bars, latest_reference_close))
+
+    if not latest_dates:
+        return CrossSectionMetrics(available=False, sample_size=0)
+    # Use the dominant latest closed trading date (tie-break by most recent date) so
+    # suspended symbols carrying stale prices from prior weeks are excluded from today's cross-section.
+    target_date = max(latest_dates.items(), key=lambda pair: (pair[1], pair[0]))[0]
+
+    rows: list[dict[str, Any]] = []
+    for symbol, snapshot, bars, latest_reference_close in prepared:
         latest = bars[-1]
-        closes = [float(bar.close) for bar in bars]
-        if min(closes[-60:]) <= 0:
+        if _to_cn_naive(latest.time).date() != target_date:
             continue
-        current_cap = float(snapshot.market_cap or snapshot.float_market_cap)
+        closes = [(_safe_finite_float(bar.close) if _safe_finite_float(bar.close) is not None else math.nan) for bar in bars]
+        if not all(math.isfinite(c) and c > 0.0 for c in closes[-60:]):
+            continue
+        highs60_raw = [_safe_finite_float(b.high) for b in bars[-60:]]
+        if any(h is None or h <= 0.0 for h in highs60_raw):
+            continue
+        highs60 = [float(h) for h in highs60_raw if h is not None]
+        current_cap = _finite_pos(snapshot.market_cap) or _finite_pos(snapshot.float_market_cap)
         historical_cap = current_cap
-        if cutoff is not None and latest_reference_close > 0:
+        if cutoff is not None and latest_reference_close > 0.0 and historical_cap > 0.0:
             # The live universe exposes current capitalisation, not a daily
             # point-in-time series.  Scaling it by the historical/current price
             # ratio reconstructs the short replay without treating today's rank
             # as if it had been identical on every prior date.
-            historical_cap *= closes[-1] / latest_reference_close
+            scaled_cap = historical_cap * (closes[-1] / latest_reference_close)
+            historical_cap = (
+                scaled_cap if (math.isfinite(scaled_cap) and scaled_cap > 0.0) else 0.0
+            )
+        # Never leak current-day snapshot.amount into historical cutoff replays.
+        latest_amt = _finite_pos(latest.amount)
+        day_amount = latest_amt if cutoff is not None else (latest_amt or _finite_pos(snapshot.amount))
+        ret20_by_date: dict[date, float] = {}
+        start_idx = max(20, len(closes) - 270)
+        for idx in range(start_idx, len(closes)):
+            prev_c = closes[idx - 20]
+            cur_c = closes[idx]
+            if math.isfinite(prev_c) and math.isfinite(cur_c) and prev_c > 0.0 and cur_c > 0.0:
+                ret = cur_c / prev_c - 1.0
+                if math.isfinite(ret):
+                    ret20_by_date[_to_cn_naive(bars[idx].time).date()] = ret
+        ma20 = sum(closes[-20:]) / 20.0
+        ret20 = closes[-1] / closes[-21] - 1.0
+        if not (math.isfinite(ma20) and math.isfinite(ret20)):
+            continue
         rows.append(
             {
                 "symbol": symbol,
                 "close": closes[-1],
-                "ma20": sum(closes[-20:]) / 20,
-                "high60": max(closes[-60:]),
-                "return20": closes[-1] / closes[-21] - 1.0,
+                "ma20": ma20,
+                "high60": max(highs60),
+                "return20": ret20,
                 "cap": historical_cap,
-                "amount": float(latest.amount or snapshot.amount),
-                "closes": closes,
+                "amount": day_amount,
+                "ret20_by_date": ret20_by_date,
             }
         )
     if len(rows) < 300:
         return CrossSectionMetrics(available=False, sample_size=len(rows))
 
-    caps = sorted((row for row in rows if row["cap"] > 0), key=lambda row: row["cap"])
+    caps = sorted(
+        (row for row in rows if math.isfinite(row["cap"]) and row["cap"] > 0.0),
+        key=lambda row: (row["cap"], str(row["symbol"])),
+    )
     if len(caps) < 300:
         return CrossSectionMetrics(available=False, sample_size=len(caps))
     top100_symbols = {row["symbol"] for row in caps[-100:]}
@@ -140,34 +252,43 @@ def compute_cross_section_metrics(
     new_high_fraction = len(new_highs) / len(caps)
     new_high_cap = sum(row["cap"] for row in new_highs)
     large_high_cap = sum(row["cap"] for row in new_highs if row["symbol"] in top100_symbols)
-    large_share = large_high_cap / new_high_cap if new_high_cap > 0 else 0.0
+    large_share = (
+        large_high_cap / new_high_cap
+        if (math.isfinite(new_high_cap) and new_high_cap > 0.0 and math.isfinite(large_high_cap))
+        else 0.0
+    )
     breadth = sum(row["close"] > row["ma20"] for row in caps) / len(caps)
     main_rows = [
         row
         for row in caps
-        if str(row["symbol"]).startswith(("000", "001", "002", "003", "600", "601", "603", "605"))
+        if is_main_board_symbol(str(row["symbol"]))
     ]
     main_breadth = (
         sum(row["close"] > row["ma20"] for row in main_rows) / len(main_rows)
         if main_rows
         else math.nan
     )
-    total_amount = sum(max(0.0, row["amount"]) for row in caps)
-    top10_amount = sum(sorted((max(0.0, row["amount"]) for row in caps), reverse=True)[:10])
-    amount_share = top10_amount / total_amount if total_amount > 0 else 0.0
+    valid_amounts = [row["amount"] for row in caps if math.isfinite(row["amount"]) and row["amount"] > 0.0]
+    total_amount = sum(valid_amounts)
+    top10_amount = sum(sorted(valid_amounts, reverse=True)[:10])
+    amount_share = (
+        top10_amount / total_amount
+        if (math.isfinite(total_amount) and total_amount > 0.0 and math.isfinite(top10_amount))
+        else 0.0
+    )
 
     top300 = caps[-300:]
     dispersion = _std([row["return20"] for row in top300])
     historical_dispersion: list[float] = []
-    common_depth = min(min(len(row["closes"]) for row in top300), 270)
-    for lag in range(common_depth - 21, -1, -1):
-        values = []
-        for row in top300:
-            closes = row["closes"]
-            end = len(closes) - 1 - lag
-            start = end - 20
-            if start >= 0 and closes[start] > 0:
-                values.append(closes[end] / closes[start] - 1.0)
+    # Align historical Top-300 return dispersion strictly by calendar trading date
+    # so suspensions never misalign lags and a newly listed stock cannot collapse history depth.
+    date_counts: Counter[date] = Counter()
+    for row in top300:
+        for bar_date in row["ret20_by_date"]:
+            date_counts[bar_date] += 1
+    eligible_dates = sorted(d for d, cnt in date_counts.items() if cnt >= 250)[-250:]
+    for d in eligible_dates:
+        values = [row["ret20_by_date"][d] for row in top300 if d in row["ret20_by_date"]]
         if len(values) >= 250:
             historical_dispersion.append(_std(values))
     dispersion_80th = _percentile(historical_dispersion, 0.80)
@@ -218,61 +339,207 @@ def new_board_trend_overlay_allowed(cross: CrossSectionMetrics) -> bool:
     )
 
 
+def _portfolio_records(
+    snapshots: Sequence[EquitySnapshot],
+    fetches: Mapping[str, FetchResult],
+) -> list[dict[str, float | str]]:
+    prepared: list[tuple[str, EquitySnapshot, tuple[Bar, ...]]] = []
+    latest_dates: Counter[date] = Counter()
+    fetches_by_norm: dict[str, FetchResult] = {}
+    for fk, fv in fetches.items():
+        nf = _norm_symbol(fk)
+        if nf and nf not in fetches_by_norm:
+            fetches_by_norm[nf] = fv
+    seen_syms: set[str] = set()
+    for snapshot in snapshots:
+        raw_sym = str(snapshot.symbol or "").strip()
+        norm_sym = _norm_symbol(raw_sym)
+        if not norm_sym or norm_sym in seen_syms:
+            continue
+        fetched = fetches.get(raw_sym) or fetches_by_norm.get(norm_sym)
+        if fetched is None:
+            continue
+        seen_syms.add(norm_sym)
+        ordered_bars = sorted(
+            (bar for bar in fetched.bars if bar.closed),
+            key=lambda bar: _to_cn_naive(bar.time),
+        )
+        dedup_bars: dict[date, Bar] = {}
+        for bar in ordered_bars:
+            dedup_bars[_to_cn_naive(bar.time).date()] = bar
+        bars = tuple(dedup_bars.values())
+        if len(bars) < 21:
+            continue
+        latest_dates[_to_cn_naive(bars[-1].time).date()] += 1
+        prepared.append((raw_sym, snapshot, bars))
+
+    if not latest_dates:
+        return []
+    target_date = max(latest_dates.items(), key=lambda pair: (pair[1], pair[0]))[0]
+
+    records: list[dict[str, float | str]] = []
+    for raw_sym, snapshot, bars in prepared:
+        if _to_cn_naive(bars[-1].time).date() != target_date:
+            continue
+        closes21_raw = [_safe_finite_float(bar.close) for bar in bars[-21:]]
+        amounts20_raw = [_safe_finite_float(bar.amount) for bar in bars[-20:]]
+        if any(c is None or c <= 0.0 for c in closes21_raw):
+            continue
+        if any(a is None or a < 0.0 for a in amounts20_raw):
+            continue
+        closes21 = [float(c) for c in closes21_raw if c is not None]
+        amounts20 = [float(a) for a in amounts20_raw if a is not None]
+        raw_px = _safe_finite_float(getattr(snapshot, "nominal_price", None))
+        snap_px = raw_px if (raw_px is not None and raw_px > 0.0) else (_safe_finite_float(getattr(snapshot, "price", None)) or 0.0)
+        nom_px = snap_px if (math.isfinite(snap_px) and snap_px > 0.0) else closes21[-1]
+        cap_val = _finite_pos(snapshot.float_market_cap) or _finite_pos(snapshot.market_cap)
+        amt_val = _finite_pos(bars[-1].amount) or _finite_pos(snapshot.amount)
+        ma20 = sum(closes21[-20:]) / 20.0
+        amt20 = sum(amounts20) / len(amounts20)
+        ret1 = closes21[-1] / closes21[-2] - 1.0
+        ret5 = closes21[-1] / closes21[-6] - 1.0
+        ret20 = closes21[-1] / closes21[-21] - 1.0
+        if not all(math.isfinite(v) for v in (ma20, amt20, ret1, ret5, ret20)):
+            continue
+        records.append(
+            {
+                "symbol": raw_sym,
+                "price": closes21[-1],
+                "nominal_price": nom_px,
+                "ma20": ma20,
+                "cap": cap_val,
+                "amount": amt_val,
+                "amount20": amt20,
+                "return1": ret1,
+                "return5": ret5,
+                "return20": ret20,
+            }
+        )
+    return records
+
+
+def _crowding_liquid_rows(
+    records: list[dict[str, float | str]],
+) -> list[dict[str, float | str]]:
+    """Backtest `_crowding_leaders` universe: close>MA20, amount>=5e7, sorted by amount."""
+    valid = [
+        row
+        for row in records
+        if float(row["amount"]) >= 50_000_000
+        and float(row["return20"]) > -1.0
+        and float(row["price"]) > float(row["ma20"])
+    ]
+    return sorted(valid, key=lambda row: (-float(row["amount"]), str(row["symbol"])))
+
+
+def crowding_liquidity_top50(
+    snapshots: Sequence[EquitySnapshot],
+    fetches: Mapping[str, FetchResult],
+) -> set[str]:
+    """Return the amount top-50 set used by the frozen 3-day liquidity exit."""
+    liquid = _crowding_liquid_rows(_portfolio_records(snapshots, fetches))
+    return {str(row["symbol"]) for row in liquid[:50]}
+
+
+def _is_st_or_delist_name(name: Any) -> bool:
+    norm = "".join(unicodedata.normalize("NFKC", str(name or "")).upper().split())
+    return bool(norm) and ("ST" in norm or "退" in norm)
+
+
 def select_portfolio_symbols(
     strategy: str,
     snapshots: Sequence[EquitySnapshot],
     fetches: Mapping[str, FetchResult],
+    *,
+    index_bars: Sequence[Bar] | None = None,
+    enable_regulatory_guard: bool = True,
 ) -> list[str]:
-    """Return the frozen portfolio-level weekly target list for live paper orders."""
+    """Return the portfolio-level weekly target list for live paper orders.
 
-    records: list[dict[str, float | str]] = []
-    for snapshot in snapshots:
-        fetched = fetches.get(snapshot.symbol)
-        if fetched is None:
-            continue
-        bars = tuple(sorted((bar for bar in fetched.bars if bar.closed), key=lambda bar: bar.time))
-        if len(bars) < 21:
-            continue
-        closes = [float(bar.close) for bar in bars]
-        amounts = [float(bar.amount) for bar in bars[-20:]]
-        if closes[-6] <= 0 or closes[-21] <= 0:
-            continue
-        records.append(
-            {
-                "symbol": snapshot.symbol,
-                "price": closes[-1],
-                "cap": float(snapshot.float_market_cap or snapshot.market_cap),
-                "amount": float(bars[-1].amount or snapshot.amount),
-                "amount20": sum(amounts) / len(amounts),
-                "return1": closes[-1] / closes[-2] - 1.0,
-                "return5": closes[-1] / closes[-6] - 1.0,
-                "return20": closes[-1] / closes[-21] - 1.0,
-            }
-        )
+    Applies the Five-Layer A-Share Regulatory & Delisting Shield:
+      - Rule 5 (`small_cap_reversal`): skips bottom 2% extreme micro-cap delisting shells
+        (uses the 2%–12% float-cap percentile band when universe >= 50 stocks).
+      - Rules 1–4: excludes stocks blocked by `evaluate_regulatory_guard` (upward/downward
+        abnormal deviations, high-freq abnormal, 10d severe cooldown, >=2 limit-downs, <2.0 CNY).
+    """
+
+    # R35-A2: Match `_portfolio_records` canonical symbol resolution so prefixed `fetches` keys
+    # (`sh601000`) or whitespace-padded snapshot symbols NEVER bypass regulatory guard or ST filters!
+    fetches_by_norm: dict[str, FetchResult] = {}
+    for fk, fv in fetches.items():
+        nf = _norm_symbol(fk)
+        if nf and nf not in fetches_by_norm:
+            fetches_by_norm[nf] = fv
+
+    def _lookup_fetch(sym_val: str) -> FetchResult | None:
+        raw_k = str(sym_val or "").strip()
+        if not raw_k:
+            return None
+        return fetches.get(raw_k) or fetches_by_norm.get(_norm_symbol(raw_k))
+
+    def _reg_ok(symbol: str, nominal_close: float | None = None) -> bool:
+        if not enable_regulatory_guard:
+            return True
+        fetched = _lookup_fetch(symbol)
+        if fetched is None or not fetched.bars:
+            return True
+        return not evaluate_regulatory_guard(
+            fetched.bars,
+            index_bars,
+            symbol=_norm_symbol(symbol) or symbol,
+            is_st=False,
+            nominal_close=nominal_close,
+        ).blocked
+
+    blocked_symbols: set[str] = set()
+    for snap in snapshots:
+        sym = str(snap.symbol or "").strip()
+        norm_s = _norm_symbol(sym)
+        fetched = _lookup_fetch(sym)
+        if _is_st_or_delist_name(getattr(snap, "name", "")) or (
+            fetched is not None and _is_st_or_delist_name(getattr(fetched, "name", ""))
+        ):
+            if norm_s:
+                blocked_symbols.add(norm_s)
+            if sym:
+                blocked_symbols.add(sym)
+
+    records = [
+        row
+        for row in _portfolio_records(snapshots, fetches)
+        if str(row["symbol"]) not in blocked_symbols
+        and _norm_symbol(row["symbol"]) not in blocked_symbols
+    ]
     if strategy == SMALL_REVERSAL:
         valid = [
             row
             for row in records
-            if 2.0 <= float(row["price"]) <= 100.0
+            if SMALL_CAP_MIN_PRICE <= float(row["nominal_price"]) <= SMALL_CAP_MAX_PRICE
             and float(row["cap"]) > 0
-            and float(row["amount20"]) >= 30_000_000
-            and float(row["return5"]) < 0
+            and float(row["amount20"]) >= SMALL_CAP_MIN_AMOUNT20
+            and SMALL_CAP_RET5_MIN <= float(row["return5"]) < 0
             and abs(float(row["return1"])) < 0.095
+            and _reg_ok(str(row["symbol"]), float(row["nominal_price"]))
         ]
         if len(valid) < 20:
             return []
-        threshold = sorted(float(row["cap"]) for row in valid)[max(0, int(len(valid) * 0.10) - 1)]
-        small = [row for row in valid if float(row["cap"]) <= threshold]
-        small.sort(key=lambda row: float(row["return5"]))
-        return [str(row["symbol"]) for row in small[:20]]
+        sorted_caps = sorted(float(row["cap"]) for row in valid)
+        lo_idx = max(1, int(len(sorted_caps) * SMALL_CAP_BAND_LO_PCT)) if len(sorted_caps) >= 20 else 0
+        hi_idx = min(
+            len(sorted_caps) - 1,
+            max(lo_idx, int(len(sorted_caps) * SMALL_CAP_BAND_HI_PCT) - 1),
+        )
+        lo_cap = sorted_caps[lo_idx]
+        hi_cap = sorted_caps[hi_idx]
+        small = [row for row in valid if lo_cap <= float(row["cap"]) <= hi_cap]
+        small.sort(key=lambda row: (float(row["return5"]), str(row["symbol"])))
+        return [str(row["symbol"]) for row in small[:SMALL_CAP_POOL_SIZE]]
     if strategy == CROWDING:
-        valid = [
-            row
-            for row in records
-            if float(row["amount"]) >= 50_000_000 and float(row["return20"]) > -1.0
+        liquid = [
+            row for row in _crowding_liquid_rows(records)[:100]
+            if _reg_ok(str(row["symbol"]), float(row["nominal_price"]))
         ]
-        liquid = sorted(valid, key=lambda row: float(row["amount"]), reverse=True)[:100]
-        liquid.sort(key=lambda row: float(row["return20"]), reverse=True)
+        liquid.sort(key=lambda row: (-float(row["return20"]), str(row["symbol"])))
         return [str(row["symbol"]) for row in liquid[:8]]
     return []
 
@@ -281,7 +548,7 @@ class StrictSingleCashGateRouter:
     """Stateful live form of the frozen hierarchical single-strategy router."""
 
     def __init__(self, state: Mapping[str, Any] | None = None) -> None:
-        self.state = dict(state or {})
+        self.state = deepcopy(dict(state or {}))
 
     def evaluate(
         self,
@@ -291,15 +558,97 @@ class StrictSingleCashGateRouter:
         *,
         force: bool = False,
     ) -> dict[str, Any]:
-        bars = tuple(sorted((bar for bar in a500_bars if bar.closed), key=lambda bar: bar.time))
-        if len(bars) < 250 or not cross.available:
-            return self._forced(CASH, "数据预热不足，保持现金", available=False)
-        evaluation_date = bars[-1].time.date().isoformat()
-        same_date = self.state.get("last_evaluation_date") == evaluation_date
-        if same_date and not force and isinstance(
-            self.state.get("last_result"), dict
-        ):
-            return dict(self.state["last_result"])
+        ordered_bars = sorted(
+            (bar for bar in a500_bars if bar.closed),
+            key=lambda bar: _to_cn_naive(bar.time),
+        )
+        dedup_a500: dict[date, Bar] = {}
+        for bar in ordered_bars:
+            dedup_a500[_to_cn_naive(bar.time).date()] = bar
+        bars = tuple(dedup_a500.values())
+        slow_map = slow_state if isinstance(slow_state, Mapping) else {}
+        internal = str(slow_map.get("state") or "unknown")
+        slow_valid = (
+            slow_map.get("available") is not False
+            and internal in {"normal", "systemic_bear", "transition"}
+        )
+        closes_tail_raw = [_safe_finite_float(bar.close) for bar in bars[-250:]] if len(bars) >= 250 else []
+        closes_valid = (
+            len(closes_tail_raw) == 250
+            and all(c is not None and c > 0.0 for c in closes_tail_raw)
+            and math.isfinite(sum(float(c) for c in closes_tail_raw if c is not None))
+        )
+        closes = [float(c) for c in closes_tail_raw if c is not None] if closes_valid else []
+        cross_breadth = _safe_finite_float(getattr(cross, "breadth_above_ma20", None))
+        cross_small_edge = _safe_finite_float(getattr(cross, "small_edge_pct", None))
+        cross_valid = (
+            bool(getattr(cross, "available", False))
+            and cross_breadth is not None
+            and cross_small_edge is not None
+        )
+        if not (closes_valid and slow_valid and cross_valid):
+            # N52 + R15-B3: Data unavailability or corrupt inputs MUST NEVER overwrite `current_route`
+            # to CASH, mutate `evaluation_day_start`/`last_evaluation_date`, or wipe `route_pending`!
+            prev_route = str(self.state.get("current_route") or CASH)
+            reason_txt = (
+                "数据预热不足，保留上次有效路由"
+                if (len(bars) < 250 or not getattr(cross, "available", False))
+                else "输入行情或市场状态异常，保留上次有效路由"
+            )
+            return {
+                "profile": STRICT_CASH_GATE_PROFILE,
+                "available": False,
+                "evaluation_date": self.state.get("last_evaluation_date"),
+                "route": prev_route,
+                "cash": prev_route == CASH,
+                "reason": reason_txt,
+                "pending_route": self.state.get("route_pending"),
+                "pending_days": _safe_nonneg_int(self.state.get("route_pending_days", 0)),
+                "parameters": asdict(FROZEN_PARAMETERS),
+                "metrics": {},
+            }
+        evaluation_date = _to_cn_naive(bars[-1].time).date().isoformat()
+        last_eval_raw = self.state.get("last_evaluation_date")
+        last_eval_date = ""
+        if last_eval_raw:
+            cand_eval_d = str(last_eval_raw).strip()[:10]
+            try:
+                last_eval_date = date.fromisoformat(cand_eval_d).isoformat()
+            except ValueError:
+                last_eval_date = ""
+        if last_eval_date and evaluation_date < last_eval_date:
+            if isinstance(self.state.get("last_result"), dict):
+                return deepcopy(self.state["last_result"])
+            prev_route = str(self.state.get("current_route") or CASH)
+            return {
+                "profile": STRICT_CASH_GATE_PROFILE,
+                "available": False,
+                "evaluation_date": last_eval_date,
+                "route": prev_route,
+                "cash": prev_route == CASH,
+                "reason": "滞后行情日期，保留上次有效路由",
+                "pending_route": self.state.get("route_pending"),
+                "pending_days": _safe_nonneg_int(self.state.get("route_pending_days", 0)),
+                "parameters": asdict(FROZEN_PARAMETERS),
+                "metrics": {},
+            }
+        same_date = last_eval_date == evaluation_date
+        if same_date and not force:
+            if isinstance(self.state.get("last_result"), dict):
+                return deepcopy(self.state["last_result"])
+            prev_route = str(self.state.get("current_route") or CASH)
+            return {
+                "profile": STRICT_CASH_GATE_PROFILE,
+                "available": False,
+                "evaluation_date": last_eval_date,
+                "route": prev_route,
+                "cash": prev_route == CASH,
+                "reason": "同日已评估，保留当前有效路由",
+                "pending_route": self.state.get("route_pending"),
+                "pending_days": _safe_nonneg_int(self.state.get("route_pending_days", 0)),
+                "parameters": asdict(FROZEN_PARAMETERS),
+                "metrics": {},
+            }
         if same_date and force:
             if isinstance(self.state.get("evaluation_day_start"), dict):
                 baseline = deepcopy(self.state["evaluation_day_start"])
@@ -312,7 +661,21 @@ class StrictSingleCashGateRouter:
                 # prevents repeated manual scans from pretending to be new days;
                 # DashboardApplication replaces this legacy state by replaying
                 # recent closed daily bars once full-market history is available.
-                return dict(self.state["last_result"])
+                return deepcopy(self.state["last_result"])
+            else:
+                prev_route = str(self.state.get("current_route") or CASH)
+                return {
+                    "profile": STRICT_CASH_GATE_PROFILE,
+                    "available": False,
+                    "evaluation_date": last_eval_date,
+                    "route": prev_route,
+                    "cash": prev_route == CASH,
+                    "reason": "同日缺少基线快照，保留当前有效路由",
+                    "pending_route": self.state.get("route_pending"),
+                    "pending_days": _safe_nonneg_int(self.state.get("route_pending_days", 0)),
+                    "parameters": asdict(FROZEN_PARAMETERS),
+                    "metrics": {},
+                }
         elif not same_date:
             baseline = {
                 key: deepcopy(value)
@@ -326,7 +689,6 @@ class StrictSingleCashGateRouter:
             }
             self.state["evaluation_day_start"] = baseline
         self.state["last_evaluation_date"] = evaluation_date
-        closes = [float(bar.close) for bar in bars]
         close = closes[-1]
         ma20 = sum(closes[-20:]) / 20
         ma60 = sum(closes[-60:]) / 60
@@ -343,15 +705,14 @@ class StrictSingleCashGateRouter:
         bull = self._confirmed("bull", bull_raw, 3)
         crowd_raw = bool(cross.crowd_raw and ret20 >= -2.0 and close >= ma20)
         crowd = self._confirmed("crowd", crowd_raw, FROZEN_PARAMETERS.crowd_confirmation_days)
+        internal = str(slow_state.get("state") or "unknown")
+        # Matches backtest run_crowding_momentum(..., confirmation_days=3) strictly so
+        # automatic CROWDING stays cash during unconfirmed bull-top risk windows.
+        crowd_source_raw = bool(crowd_raw and internal != "systemic_bear")
+        crowd_source_active = self._confirmed("crowd_source", crowd_source_raw, 3)
         small = self._confirmed(
             "small", cross.small_edge_pct >= 0.0, FROZEN_PARAMETERS.small_confirmation_days
         )
-        internal = str(slow_state.get("state") or "unknown")
-        if internal == "systemic_bear":
-            return self._forced(CASH, "慢速系统性熊市", metrics=self._metrics(close, ma250, ret20, cross))
-        if internal == "transition":
-            return self._forced(CASH, "隐藏过渡：现金", metrics=self._metrics(close, ma250, ret20, cross))
-
         range_market = bool(
             not bull_raw
             and abs(ret20) <= 8.0
@@ -359,28 +720,41 @@ class StrictSingleCashGateRouter:
             and abs((ma20 / ma60 - 1) * 100) <= 8.0
             and abs((ma20 / ma20_old - 1) * 100) <= 4.0
         )
+        metrics_payload = self._metrics(
+            close,
+            ma250,
+            ret20,
+            cross,
+            crowd_signal_active=crowd_source_active,
+            range_market=range_market,
+        )
+        if internal == "systemic_bear":
+            # Reset pre-bear cash_gate / fast_exhaustion latches so stale latches
+            # never ghost-trigger after bear exit is confirmed.
+            self._reset_confirmed("cash_gate")
+            self._reset_confirmed("fast_exhaustion")
+            return self._forced(CASH, "慢速系统性熊市", metrics=metrics_payload)
+        if internal == "transition":
+            self._reset_confirmed("cash_gate")
+            self._reset_confirmed("fast_exhaustion")
+            return self._forced(CASH, "隐藏过渡：现金", metrics=metrics_payload)
+
         weak = bool(slow_state.get("entry_ma_blocked"))
-        accel = ret20 >= 6.0 and cross.breadth_above_ma20 >= 0.50
 
         if bull:
-            desired, reason = CROWDING, "强牛默认：抱团龙头动量"
-            if crowd:
-                desired, reason = RANGE, "强牛/crowd信号：横盘轮动"
-            elif small:
-                desired, reason = TREND, "强牛/small信号：趋势回调"
-            elif accel:
-                desired, reason = FAST, "强牛/accel信号：快速突破"
+            desired, reason = TREND, "强牛主力：趋势回调"
             side = False
         else:
-            desired, reason = TREND, "震荡默认：趋势回调"
-            if crowd:
-                desired, reason = RANGE, "震荡/crowd信号：横盘轮动"
-            elif small:
-                desired, reason = TREND, "震荡/small信号：趋势回调"
-            elif range_market:
-                desired, reason = TREND, "震荡/range信号继承默认：趋势回调"
-            elif weak:
-                desired, reason = SMALL_REVERSAL, "震荡/weak信号：小市值反转"
+            # Validated Scheme C (E2) routing rule (zero-illusion 2018-2026 audit):
+            # Route to purified small-cap reversal whenever A500 is deeply weak
+            # (below 20d/60d trend gate) AND outside crowding or narrow range chop,
+            # including weak sessions where small caps lead large caps (`small=True`).
+            # Note: improves 2018-2026 MaxDD 11.77% -> 9.27% (Calmar 2.71 -> 3.93 with
+            # 511880 cash sweep), with higher 2015 leverage-crash DD tradeoff (22.39%).
+            if weak and (not crowd) and (not range_market):
+                desired, reason = SMALL_REVERSAL, "深弱破位震荡：小市值反转(8槽)"
+            else:
+                desired, reason = TREND, "常态震荡主力：趋势回调"
             side = True
 
         ma_gap = (close / ma250 - 1) * 100
@@ -395,12 +769,12 @@ class StrictSingleCashGateRouter:
             return self._forced(
                 CASH,
                 f"弱势横盘现金：A500/MA250={ma_gap:+.2f}%，替代{desired}",
-                metrics=self._metrics(close, ma250, ret20, cross),
+                metrics=metrics_payload,
             )
         base_result = self._switch_confirmed(
             desired,
             reason,
-            metrics=self._metrics(close, ma250, ret20, cross),
+            metrics=metrics_payload,
         )
         base_route = str(base_result.get("route") or CASH)
 
@@ -451,7 +825,8 @@ class StrictSingleCashGateRouter:
             )
 
         trend_mismatch = bool(
-            base_route == TREND
+            FROZEN_PARAMETERS.trend_mismatch_enabled
+            and base_route == TREND
             and range_market
             and ret20 <= FROZEN_PARAMETERS.trend_mismatch_return20_max_pct
             and cross.breadth_above_ma20 <= FROZEN_PARAMETERS.trend_mismatch_breadth_max
@@ -470,12 +845,17 @@ class StrictSingleCashGateRouter:
         return base_result
 
     def snapshot(self) -> dict[str, Any]:
-        return dict(self.state)
+        return deepcopy(self.state)
+
+    def _reset_confirmed(self, key: str) -> None:
+        self.state[f"{key}_latched"] = False
+        self.state[f"{key}_pending"] = None
+        self.state[f"{key}_pending_days"] = 0
 
     def _confirmed(self, key: str, raw: bool, days: int) -> bool:
         latched = bool(self.state.get(f"{key}_latched", False))
         pending_value = self.state.get(f"{key}_pending")
-        pending_days = int(self.state.get(f"{key}_pending_days", 0))
+        pending_days = _safe_nonneg_int(self.state.get(f"{key}_pending_days", 0))
         if raw == latched:
             pending_value, pending_days = None, 0
         elif pending_value == raw:
@@ -495,7 +875,7 @@ class StrictSingleCashGateRouter:
             self.state["route_pending"] = None
             self.state["route_pending_days"] = 0
         elif self.state.get("route_pending") == desired:
-            days = int(self.state.get("route_pending_days", 0)) + 1
+            days = _safe_nonneg_int(self.state.get("route_pending_days", 0)) + 1
             self.state["route_pending_days"] = days
             if days >= FROZEN_PARAMETERS.switch_confirmation_days:
                 current = desired
@@ -560,20 +940,30 @@ class StrictSingleCashGateRouter:
             "cash": route == CASH,
             "reason": reason,
             "pending_route": self.state.get("route_pending"),
-            "pending_days": int(self.state.get("route_pending_days", 0)),
+            "pending_days": _safe_nonneg_int(self.state.get("route_pending_days", 0)),
             "parameters": asdict(FROZEN_PARAMETERS),
             "metrics": metrics,
         }
-        self.state["last_result"] = result
+        self.state["last_result"] = deepcopy(result)
         return result
 
     @staticmethod
-    def _metrics(close: float, ma250: float, ret20: float, cross: CrossSectionMetrics) -> dict[str, Any]:
+    def _metrics(
+        close: float,
+        ma250: float,
+        ret20: float,
+        cross: CrossSectionMetrics,
+        *,
+        crowd_signal_active: bool = False,
+        range_market: bool = False,
+    ) -> dict[str, Any]:
         return {
             "a500_close": round(close, 4),
             "a500_ma250": round(ma250, 4),
             "a500_ma250_gap_pct": round((close / ma250 - 1) * 100, 3),
             "a500_return20_pct": round(ret20, 3),
+            "crowd_signal_active": bool(crowd_signal_active),
+            "range_market": bool(range_market),
             **cross.to_dict(),
         }
 

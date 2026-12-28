@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import tempfile
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -98,10 +102,16 @@ def print_market_scan(result: "MarketScanResult") -> None:
         if plan is None:
             continue
         direction = "做多" if plan.direction == "long" else "做空"
+        amt_str = (
+            f"{item.snapshot.amount / 100_000_000:>8.2f}"
+            if float(item.snapshot.amount or 0.0) > 0
+            else f"{'—':>8}"
+        )
+        tp1_str = f"{plan.target1:>9.3f}" if float(plan.target1 or 0.0) > 0 else f"{'—':>9}"
         print(
             f"{rank:>2}    {analysis.symbol:<8} {analysis.name[:8]:<8} {direction:<4} "
-            f"{analysis.primary.score:>3}   {item.snapshot.amount / 100_000_000:>8.2f}  "
-            f"{analysis.primary.title:<18} {plan.entry:>9.3f} {plan.stop:>9.3f} {plan.target1:>9.3f}"
+            f"{analysis.primary.score:>3}   {amt_str}  "
+            f"{analysis.primary.title:<18} {plan.entry:>9.3f} {plan.stop:>9.3f} {tp1_str}"
         )
     print("\n入选解释：")
     for rank, item in enumerate(result.opportunities, 1):
@@ -116,27 +126,91 @@ def print_market_scan(result: "MarketScanResult") -> None:
         )
 
 
-def write_analysis_report(result: AnalysisResult, directory: str | Path) -> tuple[Path, Path]:
+def _safe_report_symbol(symbol: str, file_symbol: str | None = None) -> str:
+    candidate = str(file_symbol).strip() if file_symbol is not None else ""
+    raw = candidate or str(symbol or "").strip()
+    sanitized = re.sub(r"[^0-9A-Za-z_-]", "_", raw)
+    return sanitized or "symbol"
+
+
+def write_analysis_report(
+    result: AnalysisResult,
+    directory: str | Path,
+    *,
+    file_symbol: str | None = None,
+) -> tuple[Path, Path]:
     root = Path(directory)
     root.mkdir(parents=True, exist_ok=True)
     stamp = result.analyzed_at.strftime("%Y%m%d_%H%M%S")
-    stem = f"{stamp}_{result.symbol}_{result.timeframe}"
+    sym_stem = _safe_report_symbol(result.symbol, file_symbol)
+    stem = f"{stamp}_{sym_stem}_{result.timeframe}"
     json_path = root / f"{stem}.json"
     md_path = root / f"{stem}.md"
-    json_path.write_text(
-        json.dumps(result.to_dict(), ensure_ascii=False, indent=2),
-        encoding="utf-8",
+    _atomic_replace_text(
+        json_path,
+        json.dumps(result.to_dict(), ensure_ascii=False, indent=2, allow_nan=False),
+        prefix=f".{json_path.name}.",
     )
-    md_path.write_text(_analysis_markdown(result), encoding="utf-8")
+    _atomic_replace_text(
+        md_path,
+        _analysis_markdown(result),
+        prefix=f".{md_path.name}.",
+    )
     return json_path, md_path
 
 
-def write_backtest_report(result: BacktestResult, directory: str | Path) -> Path:
+def write_backtest_report(
+    result: BacktestResult,
+    directory: str | Path,
+    *,
+    file_symbol: str | None = None,
+) -> Path:
     root = Path(directory)
     root.mkdir(parents=True, exist_ok=True)
-    path = root / f"backtest_{result.symbol}_{result.timeframe}.json"
-    path.write_text(json.dumps(result.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+    sym_stem = _safe_report_symbol(result.symbol, file_symbol)
+    path = root / f"backtest_{sym_stem}_{result.timeframe}.json"
+    _atomic_replace_text(
+        path,
+        json.dumps(result.to_dict(), ensure_ascii=False, indent=2, allow_nan=False),
+        prefix=f".{path.name}.",
+    )
     return path
+
+
+def _atomic_replace_text(target: Path, text: str, *, prefix: str) -> None:
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=prefix,
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        last_perm_err: PermissionError | None = None
+        for attempt in range(5):
+            try:
+                tmp_path.replace(target)
+                tmp_path = None
+                last_perm_err = None
+                break
+            except PermissionError as exc:
+                last_perm_err = exc
+                if attempt < 4:
+                    time.sleep(0.01 * (2**attempt))
+        if last_perm_err is not None:
+            raise last_perm_err
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def write_market_scan_report(
@@ -148,14 +222,16 @@ def write_market_scan_report(
     stem = f"market_top_{stamp}_{result.timeframe}"
     json_path = root / f"{stem}.json"
     md_path = root / f"{stem}.md"
-    json_text = json.dumps(result.to_dict(), ensure_ascii=False, indent=2)
+    json_text = json.dumps(result.to_dict(), ensure_ascii=False, indent=2, allow_nan=False)
     md_text = _market_markdown(result)
-    json_path.write_text(json_text, encoding="utf-8")
-    md_path.write_text(md_text, encoding="utf-8")
+    _atomic_replace_text(json_path, json_text, prefix=f".{json_path.name}.")
+    _atomic_replace_text(md_path, md_text, prefix=f".{md_path.name}.")
     # Stable filenames make it easy for dashboards or another script to consume
     # the newest ranking without first listing the report directory.
-    (root / "market_top_latest.json").write_text(json_text, encoding="utf-8")
-    (root / "market_top_latest.md").write_text(md_text, encoding="utf-8")
+    # Atomic replace prevents truncated JSON if a process exits mid-write;
+    # commit markdown first so `market_top_latest.json` is the final atomic commit point.
+    _atomic_replace_text(root / "market_top_latest.md", md_text, prefix=".market_top_latest.")
+    _atomic_replace_text(root / "market_top_latest.json", json_text, prefix=".market_top_latest.")
     return json_path, md_path
 
 
@@ -243,11 +319,18 @@ def _market_markdown(result: "MarketScanResult") -> str:
         plan = analysis.primary.plan
         if plan is None:
             continue
+        amt_md = (
+            f"{item.snapshot.amount / 100_000_000:.2f}"
+            if float(item.snapshot.amount or 0.0) > 0
+            else "—"
+        )
+        tp1_md = f"{plan.target1}" if float(plan.target1 or 0.0) > 0 else "—"
+        tp2_md = f"{plan.target2}" if float(plan.target2 or 0.0) > 0 else "—"
         lines.append(
             f"| {rank} | {analysis.symbol} | {analysis.name} | "
             f"{'做多' if plan.direction == 'long' else '做空'} | {analysis.primary.score} | "
-            f"{analysis.primary.title} | {plan.entry} | {plan.stop} | {plan.target1} | "
-            f"{plan.target2} | {item.snapshot.amount / 100_000_000:.2f} |"
+            f"{analysis.primary.title} | {plan.entry} | {plan.stop} | {tp1_md} | "
+            f"{tp2_md} | {amt_md} |"
         )
     if not result.opportunities:
         lines.append("| - | - | 当前无合格机会 | - | - | - | - | - | - | - | - |")
@@ -265,7 +348,7 @@ def _market_markdown(result: "MarketScanResult") -> str:
                 *[f"- {line}" for line in analysis.explanation],
                 f"- 触发方式：{ORDER_CN.get(plan.order_type, plan.order_type)}",
                 f"- 入场/止损：{plan.entry} / {plan.stop}",
-                f"- TP1/TP2：{plan.target1} / {plan.target2}",
+                f"- 目标位：{(plan.target1 if float(plan.target1 or 0.0) > 0 else '—')} / {(plan.target2 if float(plan.target2 or 0.0) > 0 else '—')}",
                 f"- 失效条件：{plan.invalidation}",
                 "",
                 "入选依据：",
@@ -282,8 +365,8 @@ def _market_markdown(result: "MarketScanResult") -> str:
             "",
             "## 使用说明",
             "",
-            "- 排名先比较规则分数，同分时优先成交额更高、盈亏比更好的标的。",
-            "- 入场价是条件触发价，不代表看到榜单后立即市价追入。",
+            "- 排名先比较策略核心优先级与规则分数，同分时优先成交额更高、盈亏比更好的标的。",
+            "- 入场价为规则条件触发价或开盘执行参考价，不代表看到榜单后立即市价追入。",
             "- 默认只列做多机会，并过滤ST、新股、停牌、低成交额和接近涨跌停的标的。",
             "- 本结果只用于研究和辅助判断，不构成投资建议。",
             "",

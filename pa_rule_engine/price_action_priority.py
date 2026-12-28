@@ -2,10 +2,20 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from datetime import date, datetime
 from statistics import median
 from typing import Iterable
+from zoneinfo import ZoneInfo
 
 from .models import Bar
+
+_CN_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _to_cn_naive(dt: datetime) -> datetime:
+    if dt.tzinfo is not None and dt.utcoffset() is not None:
+        return dt.astimezone(_CN_TZ).replace(tzinfo=None)
+    return dt
 
 
 PRICE_ACTION_PRIORITY_STRATEGIES = frozenset(
@@ -39,7 +49,14 @@ def price_action_priority(bars: Iterable[Bar]) -> PriceActionPriority:
     to order T+1 candidates, so no T+1 price can enter the calculation.
     """
 
-    usable = tuple(sorted((bar for bar in bars if bar.closed), key=lambda bar: bar.time))
+    ordered = sorted(
+        (bar for bar in bars if bar.closed),
+        key=lambda bar: _to_cn_naive(bar.time),
+    )
+    by_date: dict[date, Bar] = {}
+    for bar in ordered:
+        by_date[_to_cn_naive(bar.time).date()] = bar
+    usable = tuple(by_date.values())
     if len(usable) < 66:
         return PriceActionPriority(False, -999.0)
     usable = usable[-130:]
@@ -48,7 +65,11 @@ def price_action_priority(bars: Iterable[Bar]) -> PriceActionPriority:
     high = [float(bar.high) for bar in usable]
     low = [float(bar.low) for bar in usable]
     volume = [float(bar.volume) for bar in usable]
-    if any(not math.isfinite(value) or value <= 0 for value in close[-66:]):
+    if any(
+        not math.isfinite(value) or value <= 0
+        for series in (open_, high, low, close)
+        for value in series
+    ) or any(not math.isfinite(value) or value < 0 for value in volume):
         return PriceActionPriority(False, -999.0)
 
     current = close[-1]
@@ -235,6 +256,8 @@ def price_action_priority(bars: Iterable[Bar]) -> PriceActionPriority:
         )
         if active
     )
+    if not math.isfinite(score):
+        return PriceActionPriority(False, -999.0)
     return PriceActionPriority(True, score, positives, risks)
 
 

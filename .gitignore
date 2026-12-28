@@ -22,3 +22,24 @@ data/*.db-wal
 /reports/*
 !/reports/.gitkeep
 !/reports/交付/
+
+
+# Local research, public quote snapshots and disposable test accounts.
+/data/paper_replay/
+/data/c3_review/
+/data/c3_results/
+/data/tmp/
+/data/reports/
+/data/a_share_universe_multisource_v1.json
+/data/
+/logs/
+/config.json
+/dashboard_host.local.txt
+*.sqlite*
+*.db
+*.db-shm
+*.db-wal
+*.pem
+*.key
+*.bundle
+*.zip

@@ -1,3 +1,5 @@
 requests>=2.31
 curl_cffi>=0.13
 baostock>=0.9.3
+akshare==1.18.64
+tzdata>=2024.1

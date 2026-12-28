@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+import math
 from typing import Any, Literal
 
 Direction = Literal["bullish", "bearish", "neutral"]
@@ -37,6 +38,19 @@ class Bar:
         return self.close < self.open
 
     def validate(self) -> None:
+        if not all(
+            math.isfinite(v)
+            for v in (
+                self.open,
+                self.high,
+                self.low,
+                self.close,
+                self.volume,
+                self.amount,
+                self.turnover_rate,
+            )
+        ):
+            raise ValueError("Bar contains non-finite numeric values")
         if min(self.open, self.high, self.low, self.close) <= 0:
             raise ValueError(f"{self.time.isoformat()} 包含非正价格")
         if self.high < max(self.open, self.close) or self.low > min(self.open, self.close):
@@ -155,7 +169,11 @@ class AnalysisResult:
     source: str = "eastmoney"
 
     def to_dict(self) -> dict[str, Any]:
-        return _json_ready(asdict(self))
+        payload = _json_ready(asdict(self))
+        pf = payload.get("profit_factor")
+        if isinstance(pf, float) and math.isinf(pf):
+            payload["profit_factor"] = None
+        return payload
 
 
 @dataclass(frozen=True)
@@ -196,7 +214,11 @@ class BacktestResult:
     profit_factor: float | None
 
     def to_dict(self) -> dict[str, Any]:
-        return _json_ready(asdict(self))
+        payload = _json_ready(asdict(self))
+        pf = payload.get("profit_factor")
+        if isinstance(pf, float) and math.isinf(pf):
+            payload["profit_factor"] = None
+        return payload
 
 
 def _json_ready(value: Any) -> Any:

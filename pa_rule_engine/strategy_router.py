@@ -1,23 +1,46 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
+from datetime import date, datetime
 from typing import Any, Iterable
+from zoneinfo import ZoneInfo
 
 from .config import AppConfig, MarketRegimeSettings, validate_config
 from .models import Bar
 
+_CN_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _to_cn_naive(dt: datetime) -> datetime:
+    if dt.tzinfo is not None and dt.utcoffset() is not None:
+        return dt.astimezone(_CN_TZ).replace(tzinfo=None)
+    return dt
+
 TREND = "trend_pullback"
 RANGE_ROTATION = "range_rotation_sentiment"
 FAST_BREAKOUT = "leader_breakout_sentiment"
+# Legacy SQLite metadata profile identifier ("405" was the initial research run ID);
+# preserved verbatim for backward compatibility with existing `data/paper_trading.db`.
 STRICT_SINGLE_CASH_GATE = "strict_single_cash_gate_405"
 SMALL_CAP_REVERSAL = "small_cap_reversal"
 CROWDING_MOMENTUM = "crowding_momentum"
+BEAR_CASH_SLEEVE = "bear_cash_sleeve"
+DRAGON_ULTRASHORT = "dragon_ultrashort"
+ACTIVE_MANUAL_STRATEGIES = (
+    TREND,
+    SMALL_CAP_REVERSAL,
+    BEAR_CASH_SLEEVE,
+    DRAGON_ULTRASHORT,
+)
 MANUAL_STRATEGIES = (
     TREND,
     RANGE_ROTATION,
     FAST_BREAKOUT,
     CROWDING_MOMENTUM,
     SMALL_CAP_REVERSAL,
+    BEAR_CASH_SLEEVE,
+    DRAGON_ULTRASHORT,
 )
 SELECTABLE_STRATEGIES = (STRICT_SINGLE_CASH_GATE, *MANUAL_STRATEGIES)
 
@@ -52,39 +75,68 @@ class StrategySpec:
 STRATEGY_SPECS = {
     STRICT_SINGLE_CASH_GATE: StrategySpec(
         key=STRICT_SINGLE_CASH_GATE,
-        label="严格单策略切换 + 弱势门（存在熊市风险）",
-        environment="A500判断牛市、震荡或熊市；任何时点只运行一个子策略，风险过高时暂停新开仓",
-        summary="固定使用18只持仓版本：市场状态先在五个子策略中只选一个；原技术条件决定股票能否入选，趋势回调和快速突破再用日线走势结构给合格候选排先后；资金活跃、同群走强和倍量异动只调整买入份额。检测到熊市风险或快速行情扩散转弱时暂停新开仓。",
-        entry_rules=("新子策略信号连续出现3天才切换", "市场只由少数龙头带动时，优先使用抱团龙头策略", "第一层：原技术条件决定买不买；趋势强牛原始分至少103、普通震荡至少108", "趋势回调和快速突破内部：持续上涨、高低点抬高、二次转强、突破回踩等结构排在前面；过热、方向混乱和趋势末端靠后，但不新增或删除候选", "第二层：普通技术信号按原仓位1.75倍；过去252日涨停至少6次且近22日至少1次、但同群未确认时按1.60倍；同群20日收益中位数不低于0且上涨宽度至少70%时按2.00倍", "第三层：趋势回调或小市值反转若近7日至少1日成交量达到20日均量的1.75倍，再把买入份额乘1.75", "强牛且当日有买入信号时再乘1.10；所有叠加后单票仍不超过20%", "弱势风险门：A500比近250日平均价格低至少2%，且近20日涨幅不超过8%", "快速策略保护：指数仍强但上涨面收窄、小盘明显落后时不再追突破"),
-        exit_rules=("切换先撤旧自动挂单", "下一可交易日退出旧策略仓位", "旧仓未清完前禁止新策略买入", "趋势回调：浮盈达到25%后，按此前最高价回落15%设置次日保护价，且不低于成本", "仅小市值反转：已有8%浮盈后若放量但涨不动，收盘确认并在下一交易日开盘止盈"),
-        evidence="2018–2026主板时点回放（价格行为排序＋趋势25%启动/最高价回吐15%保护）：50万元累计收益+1017.41%、胜率57.02%、历史最大下跌11.50%、PF 2.300；5万元累计收益+959.73%、胜率55.90%、历史最大下跌11.86%、PF 2.336。训练期、2025-10后的留出期和2024-10-10后的重点期回撤均低于12%；排序只作用于已通过原技术条件的趋势回调与快速突破候选。",
+        label="全天候自动切换 + 热盘并行短线龙头",
+        environment="按大盘强弱自动在多套策略之间协同运行",
+        summary="平时拿 80% 主仓在「趋势回调」和「小市值反转」之间随行情切换（弱市且非拥挤/非窄幅横盘时自动切入小市值反转），同时留 20% 机动仓在短线热度起来时同步做「人气龙头超短」；账户近 20 天走势剧烈震荡时自动按波动率收紧新仓（最低 35%）控制回撤，遇到大盘走熊或连续 4 天走弱自动切入「熊市国债+黄金逆波防守 + 恐慌反弹」体系，日终剩余闲置现金自动按 511880 银华日利计提现金收益。",
+        entry_rules=(
+            "常规换策略需连续 3 天确认，避免反复折腾；走熊或连续 4 天走弱直接切入熊市防守；日终未占用现金自动计提 511880 货币ETF/逆回购现金增强收益",
+            "80/20 仓位分工：平时主策略占 80%，预留 20% 机动资金给热门短线龙头（盘后备选最多 16 只，开盘择优买满 2 只即自动撤销其余挂单）",
+            "账户波动自动控仓：持续跟踪近 20 个交易日账户净值起伏，行情平稳时满额 100% 下单；一旦震荡加大（折合年化波动超过 12%），新开仓位自动按比例缩减（最低保留 35%），等账户重新稳住再自动恢复满仓",
+            "趋势回调精选最多 5 只、均等分仓（不再给放量股额外加仓），只在上午 10:40 前突破时买入，10:40 后不追高；每天 09:26 集合竞价后自动看市场情绪，偏弱时减仓或停买",
+            "熊市防守（F5）：将闲置现金的 85% 按近 60 日波动率倒数动态配置上交所 T+0 国债ETF（511010）+ 黄金ETF（518880），设 15% 总池死区低换手；遇恐慌急跌自动 T+0 变现抄底百亿大盘反弹，熊市短线转热（涨停 ≥ 45 家、跌停 ≤ 8 家且最高连板 ≥ 3 板）改做人气龙头短线",
+        ),
+        exit_rules=(
+            "切换策略先撤销旧买单，次日开盘清旧主策略仓位（含熊市防守 ETF；并行的人气龙头不受主策略切换影响，仅在全盘空仓避险时清仓）",
+            "趋势回调：最大亏损封顶 -9%；涨到第一目标不急着卖半，而是次日起把止损抬到成本价保本并按每天 14:45 跌破 5 日均线跟踪主升浪，浮盈达 25% 后从高点回落 15% 自动锁利",
+            "人气龙头超短：按成交价 -7% 硬止损，不设固定 8% 提前止盈，涨停封死继续拿；早盘炸板跌幅过大或 15 分钟未回封就卖，午后炸板立刻卖，弱市早盘走弱或持满 3 天未封板按时间点果断退出",
+        ),
+        evidence="V13 历史对照（2018–2026，50 万元，股票 10bp）累计 +1,470.7%，最大回撤 9.37%。旧版使用日线极值修补和不同的挂单、开盘成交假设，不能据此推断模拟盘或实盘表现。",
     ),
     TREND: StrategySpec(
         key=TREND,
         label="趋势回调",
-        environment="牛市、正常上升趋势",
-        summary="上涨趋势中等回落后再买，并用成交量确认；强牛评分至少103，震荡至少108。原门槛通过后，再按持续上涨、二次转强、突破回踩等走势结构排先后。倍量异动只给已合格信号更多预算。",
-        entry_rules=("价格方向与成交量互相确认", "近5日涨幅达到24%时不再追入", "近5日涨幅达到20%时最多追价2%，其余趋势信号最多追价3%", "强牛信号连续3天成立，评分至少103", "震荡时评分至少108，不固定把仓位砍半", "近7日至少1日成交量达到20日均量1.75倍时，原买入份额再乘1.75", "A500前一日收盘不低于近20日平均价格"),
-        exit_rules=("初始保护价距离约为近14日平均波动的3倍", "盈利达到初始风险的1.12倍后把保护价抬到成本附近", "达到第一目标后，14:45跌破近5日平均价格则退出", "浮盈达到25%后，按前一日以前的最高价回落15%设置保护价，且不低于成本；下一交易日才生效"),
-        evidence="2018–2026完整资金回放：累计收益+94.02%，历史最大下跌24.36%，盈利金额约为亏损金额的1.435倍（当前主板池仍可能高估历史表现，因为退市股票数据不完整）。",
+        environment="牛市与正常震荡行情的主力策略",
+        summary="专买上升趋势里缩量回踩 20 日均线企稳的强势股，精选最多 5 只均等分仓，只在上午 10:40 前突破时买入、10:40 后不追高；自带 -9% 止损封顶、不提前卖半，靠成本保本 + 5 日线跟踪完整吃透主升浪。",
+        entry_rules=(
+            "牛市与震荡期分别按高分门槛筛选，剔除流通市值不足 50 亿的高限售/小微股、孤立独涨股及监管异动高危股，优先挑走势稳健、波动适中的领涨股",
+            "只在上午 10:40 前越过信号高点才触发买入（追价不超 2%–3%，10:40 后自动撤单不追高）",
+            "精选最多同时持 5 只，均等分仓不再给放量股额外加仓（自动模式下占 80% 主仓，每只约 15.4%，账户波动偏大时按比例缩仓）",
+        ),
+        exit_rules=(
+            "初始止损取波动距离与 -9% 封顶中更严格的一档；涨到第一目标不再提前卖半，保留全仓吃主升浪，次日起把止损抬到成本价保本",
+            "触发第一目标次日起，每天 14:45 跌破 5 日均线清仓；浮盈达到 25% 后，从最高价回落 15% 自动止盈锁利",
+        ),
+        evidence="精选 5 只均等分仓并取消提前卖半后，单笔盈亏比与收益效率大幅提升，严格控制单笔最大亏损不超过 9%。",
     ),
     RANGE_ROTATION: StrategySpec(
         key=RANGE_ROTATION,
         label="横盘轮动",
-        environment="非系统熊市、非快速上涨的横盘环境",
-        summary="股价回到近40日震荡区间下沿时低吸；只选择明显止跌、成交量适中、当天没有突然暴涨的股票。",
-        entry_rules=("近5日跌幅约为日常波动的0.8～4.5倍", "当天成交量约为近20日平均量的1.0～2.2倍", "当天上涨3%～8%，且价格表现评分在58～94之间"),
-        exit_rules=("达到第一盈利目标卖出80%", "剩余仓位等区间上沿", "不再使用固定5日到期卖出"),
-        evidence="2018–2026连续回放：累计收益+38.65%，历史最大下跌17.66%，盈利金额约为亏损金额的1.189倍。",
+        environment="抱团过热或箱体横盘",
+        summary="专在 40 日震荡箱体底部低吸止跌反抽、温和放量的股票，涨到箱体中线先落袋八成利润，不追涨。",
+        entry_rules=(
+            "近 5 日跌 0.8–4.5 倍波动，当天温和放量（1.0–2.2 倍）且收涨 3%–8%",
+            "评分 58–94 分，挂限价低吸不追高",
+        ),
+        exit_rules=(
+            "到第一盈利目标先卖 80%，剩余 20% 博箱体上沿",
+            "盈利达 1.0R 自动抬保本，不再按固定 5 天到期硬卖",
+        ),
+        evidence="2018–2026 单独回测累计 +38.65%，用于在市场拥挤过热时避开追高踩踏。",
     ),
     FAST_BREAKOUT: StrategySpec(
         key=FAST_BREAKOUT,
         label="快速突破",
-        environment="A500快速上涨",
-        summary="只做强势核心股突破近40日高点；原技术条件合格后，再按持续上涨、连续确认和突破回踩等走势结构排先后。信号出现后的下一交易日，价格真正越过信号高点才买，不提前追。",
-        entry_rules=("价格表现评分至少90", "当天成交量约为近20日平均量的1.3～2.6倍", "当天上涨4%～8%，并接近近60日最高价"),
-        exit_rules=("3个可卖日内连初始风险的一半都没赚到就退出", "达到第一盈利目标卖出30%", "关闭达到两倍初始风险后的动态跟随"),
-        evidence="2018–2026连续回放：累计收益+15.81%，历史最大下跌13.64%，只作为特定强势行情的补充。",
+        environment="牛市普涨加速期",
+        summary="大盘和多数股票齐涨时，专打强势核心股突破 40 日高点的瞬间；自动拦截高波动妖股，3 天走弱直接撤。",
+        entry_rules=(
+            "突破 40 日高点且接近 60 日高点，评分 ≥ 90、量比 1.3–2.6、收涨 4%–8%",
+            "拦掉前日振幅波动 ≥ 6% 的高波妖股；次日真过信号高点才买",
+        ),
+        exit_rules=(
+            "3 个可卖日内连 0.5R 都没赚到就认输退出",
+            "到第一盈利目标先卖 30%，到 1.2R 抬保本",
+        ),
+        evidence="仅在牛市普涨加速期启用，遇过热或扩散转弱当天自动暂停。",
     ),
 }
 
@@ -93,20 +145,67 @@ COMPONENT_STRATEGY_SPECS = {
     CROWDING_MOMENTUM: StrategySpec(
         key=CROWDING_MOMENTUM,
         label="抱团龙头动量",
-        environment="创新高的股票很少，成交和上涨主要集中在少数大公司",
-        summary="识别“指数在涨，但钱只涌向少数龙头”的行情；每周从成交额前100只中，选择近20日涨幅最强的8只。",
-        entry_rules=("创新高股票占全市场0.2%～5%", "创新高股票的总市值至少一半来自大市值前100只", "四项集中度检查至少通过三项，而且连续2天成立"),
-        exit_rules=("信号瓦解退出", "距最高收盘回撤8%退出", "连续3日跌出成交额前50退出"),
-        evidence="它是总策略里的组合选择规则。A500只能说明大盘龙头整体强弱，不能代替这种“上涨是否只集中在少数股票”的检查。",
+        environment="强牛分化避雷位",
+        summary="平时未满 3 日确认时主动空仓躲牛市见顶；真正确认大资金抱团后，每周挑选成交前 100 里最强的 8 只龙头。",
+        entry_rules=(
+            "创新高极少且大市值占主导，连续 3 日确认抱团才开仓，未确认则空仓避雷",
+            "每周锁池选站上 MA20、成交前 100 中 20 日涨幅前 8 只，总仓 95% 等权",
+        ),
+        exit_rules=(
+            "抱团信号瓦解立刻清仓",
+            "收盘距最高收盘回撤 8%，或连续 3 日跌出成交额前 50 退出",
+        ),
+        evidence="强牛见顶分化期默认避雷阀，避免高位追涨把历史回撤放大到 30% 以上。",
     ),
     SMALL_CAP_REVERSAL: StrategySpec(
         key=SMALL_CAP_REVERSAL,
         label="小市值反转",
-        environment="市场偏弱震荡，但小盘股连续3天没有跑输大盘股",
-        summary="从主板可交易股票中挑流通市值最小的10%，再选近5日跌幅最大的20只；每周调整一次。倍量异动可让已入选股票获得更高份额；已有明显浮盈后若出现放量但价格涨不动，则在下一交易日止盈。",
-        entry_rules=("股价2～100元", "近20日平均成交额至少3000万元", "近5日下跌，且当前没有涨停或跌停", "每周调整一次，总仓位95%，基础份额平均分配", "近7日至少1日成交量达到20日均量1.75倍时，原买入份额再乘1.75，单票仍受20%上限保护"),
-        exit_rules=("周频离开目标池换仓", "路由切换时严格清仓", "浮盈至少8%、当日量达到前20日均量1.5倍且涨不动时，收盘确认后在下一交易日全部止盈", "系统熊市或弱势风险门触发时禁止开仓"),
-        evidence="2018–2026总策略回放中，加入仅限小市值反转的放量滞涨止盈后，累计收益由+925.76%提高到+956.68%，胜率由56.66%提高到57.00%，最大回撤基本不变，PF由2.233提高到2.263。该规则八年触发16次，属于低频利润保护，仍需模拟盘继续观察。",
+        environment="偏弱震荡（非拥挤、非窄幅横盘）时启用",
+        summary="每周从剔除尾部垃圾股后的小盘主板股票里，精选短期超跌的最多 8 只做反弹；兼顾小资金手续费效率与大资金流动性，开盘急跌不盲目抄底。",
+        entry_rules=(
+            "股价 3–100 元、日均成交 ≥ 5000 万、近 5 天未出现极端闪崩；剔除末尾 2% 壳股，在市值后段 2%–12% 区间挑 15 只备选、最多持 8 只",
+            "每周定期换仓（自动模式下占 80% 主仓，每只约 9.5%，5 万小资金也保证至少买够一手）",
+            "防接飞刀条件买：次日高开超 5% 放弃追高；低开跌破 -1% 先观望，等盘中拉回 -1% 以上企稳再买入",
+        ),
+        exit_rules=(
+            "每周换仓卖出掉出名单的股票；大盘切换策略或转熊时严格清仓",
+            "浮盈达到 8% 以上，如果突然放量超过平时 1.5 倍却涨不动，次日开盘全部止盈落袋",
+        ),
+        evidence="近 9 年含退市股去幻觉实测胜率超 72%，精简为 8 只持仓后小资金和大资金表现都更稳健。",
+    ),
+    BEAR_CASH_SLEEVE: StrategySpec(
+        key=BEAR_CASH_SLEEVE,
+        label="熊市空窗双引擎",
+        environment="熊市或持续阴跌防御期（避险空窗时自动接管）",
+        summary="熊市行情偏冷时，以 T+0 国债ETF（511010）+ 黄金ETF（518880）按近 60 日波动率倒数风险平价打底（替代原选股慢牛），遇到全市场恐慌急跌自动 T+0 变现抄底百亿大盘股反弹，并随账户回撤平滑收紧股票仓位上限（最高 85%，回撤加大时最低降至 15%）；如果熊市里短线行情回暖，自动切到「人气龙头超短」抓主升浪。",
+        entry_rules=(
+            "F5 国债+黄金逆波打底：把扣除待买股票挂单后的闲置资金 85% 投入上交所 T+0 国债ETF（511010）与黄金ETF（518880），按 T-1 60 日波动率倒数定权，总池偏离 ≥ 15% 净值且单腿偏离 ≥ 3% 才调仓，免印花税、低换手",
+            "恐慌超跌反弹：全市场站上 20 日均线的股票不足 18% 且指数急跌时，自动按比例 T+0 变现 ETF 狙击百亿市值错杀股，等早盘 09:35–10:30 站稳分时均价且涨幅不超 4% 再买",
+            "熊市热盘切换：熊市里如果前一天主板涨停 ≥ 45 家、跌停 ≤ 8 家且最高连板 ≥ 3 板，改做人气龙头短线（需要资金时同样自动 T+0 变现防守 ETF，剩余闲钱继续留在国债+黄金）",
+            "动态回撤控仓：按近半年净值高点计算回撤，回撤从 3.5% 扩大到 10% 时，熊市股票仓位上限平滑从 85% 降到 15%",
+        ),
+        exit_rules=(
+            "防守 ETF 不设股票式 -6% 硬止损，仅在逆波再平衡超重、股票买入需 T+0 变现、或总策略切回进攻主策略时次日开盘清仓",
+            "恐慌反弹执行 -6% 硬止损、不设固定 6% 提前封顶，持满 3 个交易日次日开盘平仓；一旦大盘转好切回进攻策略，次日开盘全部清仓交接",
+        ),
+        evidence="防守 ETF 的成交受前一日成交额、可用报价及账户余额约束。V13 的历史收益及回撤仅作旧版本对照。",
+    ),
+    DRAGON_ULTRASHORT: StrategySpec(
+        key=DRAGON_ULTRASHORT,
+        label="人气龙头超短",
+        environment="短线热盘时自动并行（占 20% 机动仓 / 熊市热盘最高 45%），也可手动单跑",
+        summary="专做市场最有辨识度的热门龙头（大跌冰点后转暖 + 强势龙头首日缩量回调后的次日转强）。盘后备选最多 16 只，开盘按强弱择优进场；不设固定 8% 提前止盈，涨停封死就继续拿，盘中炸板或走弱按时间点果断退出。",
+        entry_rules=(
+            "选股范围：主板非 ST、流通市值 ≥ 15 亿、股价低于 60 元、近期走出连板的人气龙头，成交活跃排市场前半段，每天盘后最多备选 16 只",
+            "两种买法：全市场极度冰点后次日转暖时重仓抢龙头；昨日跌停不多时，做强势龙头首日缩量回踩 5/10 日线、次日高开 +0.5%～+4.5% 转强买入",
+            "仓位与情绪风控：平时热盘预留 20% 机动仓最多买 2 只（5 万小资金也保证够买一手）；熊市热盘最高 45% 最多买 3 只；早盘热门股普遍走弱或全市场低开超 60% 时空仓停买",
+        ),
+        exit_rules=(
+            "按真实成交价 -7% 硬止损；取消提前 8% 止盈，封死涨停继续拿吃连板溢价",
+            "分时炸板规则：上午炸板跌破 +6% 或超过 15 分钟没封回去就卖；下午一旦炸板立刻卖；弱市早盘 10:00 跌破开盘价和分时均价提前撤退",
+            "时间退出：持满 3 个交易日仍未封涨停，弱市在 10:00、强市在 14:00 按现价离场不恋战",
+        ),
+        evidence="全套体系里弹性最高的短线收益引擎，近 9 年实测在 5 万、50 万、200 万三档资金下均稳定有效。",
     ),
 }
 
@@ -119,12 +218,14 @@ def strategy_config(base: AppConfig, key: str) -> AppConfig:
         TREND,
         SMALL_CAP_REVERSAL,
         CROWDING_MOMENTUM,
+        BEAR_CASH_SLEEVE,
+        DRAGON_ULTRASHORT,
     }:
         config = replace(
             base,
             profile=(
                 f"paper_{key}"
-                if key in {SMALL_CAP_REVERSAL, CROWDING_MOMENTUM}
+                if key in {SMALL_CAP_REVERSAL, CROWDING_MOMENTUM, BEAR_CASH_SLEEVE, DRAGON_ULTRASHORT}
                 else base.profile
             ),
             rules=replace(base.rules, strategies=(TREND,)),
@@ -167,7 +268,14 @@ def classify_strategy_environment(
     bars: Iterable[Bar], settings: MarketRegimeSettings | None = None
 ) -> dict[str, Any]:
     settings = settings or MarketRegimeSettings()
-    usable = tuple(sorted((bar for bar in bars if bar.closed), key=lambda bar: bar.time))
+    ordered_closed = sorted(
+        (bar for bar in bars if bar.closed),
+        key=lambda bar: _to_cn_naive(bar.time),
+    )
+    dedup_by_day: dict[date, Bar] = {}
+    for bar in ordered_closed:
+        dedup_by_day[_to_cn_naive(bar.time).date()] = bar
+    usable = tuple(dedup_by_day.values())
     if len(usable) < 140:
         return {
             "available": False,
@@ -178,16 +286,48 @@ def classify_strategy_environment(
             "range_rotation": False,
         }
     closes = [float(bar.close) for bar in usable]
+    active_window = closes[-250:]
+    if not all(math.isfinite(c) and c > 0.0 for c in active_window):
+        return {
+            "available": False,
+            "label": "数据不足",
+            "reason": "A500策略路由收盘价包含非有限或非正异常值",
+            "systemic_bear": False,
+            "fast_rise": False,
+            "range_rotation": False,
+        }
     close = closes[-1]
     ma20 = sum(closes[-20:]) / 20
     ma60 = sum(closes[-60:]) / 60
     ma120 = sum(closes[-120:]) / 120
     ma20_5 = sum(closes[-25:-5]) / 20
     ma120_20 = sum(closes[-140:-20]) / 120
+    max250 = max(active_window)
+    if not all(
+        math.isfinite(v) and v > 0.0
+        for v in (close, ma20, ma60, ma120, ma20_5, ma120_20, max250)
+    ):
+        return {
+            "available": False,
+            "label": "数据不足",
+            "reason": "A500策略路由指标包含非有限异常值",
+            "systemic_bear": False,
+            "fast_rise": False,
+            "range_rotation": False,
+        }
     ret5 = (close / closes[-6] - 1) * 100
     ret20 = (close / closes[-21] - 1) * 100
-    drawdown250 = (close / max(closes[-250:]) - 1) * 100
+    drawdown250 = (close / max250 - 1) * 100
     ma20_slope5 = (ma20 / ma20_5 - 1) * 100
+    if not all(math.isfinite(v) for v in (ret5, ret20, drawdown250, ma20_slope5)):
+        return {
+            "available": False,
+            "label": "数据不足",
+            "reason": "A500策略路由指标包含非有限异常值",
+            "systemic_bear": False,
+            "fast_rise": False,
+            "range_rotation": False,
+        }
     systemic_bear = close < ma120 and ma120 < ma120_20 and drawdown250 <= -12.0
     fast_rise = (
         not systemic_bear
@@ -211,7 +351,7 @@ def classify_strategy_environment(
     )
     style_raw_states = [
         _public_style_raw(closes[:end], settings)
-        for end in range(max(65, len(closes) - 20), len(closes) + 1)
+        for end in range(80, len(closes) + 1)
     ]
     style_raw_states = [item for item in style_raw_states if item is not None]
     style_state, style_pending, style_pending_days = _confirmed_public_style(
@@ -228,7 +368,7 @@ def classify_strategy_environment(
     )
     return {
         "available": True,
-        "date": usable[-1].time.date().isoformat(),
+        "date": _to_cn_naive(usable[-1].time).date().isoformat(),
         "label": label,
         "close": round(close, 4),
         "ma20": round(ma20, 4),
@@ -262,14 +402,25 @@ def _public_style_raw(
     settings = settings or MarketRegimeSettings()
     if len(closes) < 80:
         return None
-    close = closes[-1]
-    ma20 = sum(closes[-20:]) / 20
-    ma60 = sum(closes[-60:]) / 60
-    ma20_5 = sum(closes[-25:-5]) / 20
-    ma60_20 = sum(closes[-80:-20]) / 60
-    ma20_slope5 = (ma20 / ma20_5 - 1) * 100 if ma20_5 else 0.0
-    ma60_slope20 = (ma60 / ma60_20 - 1) * 100 if ma60_20 else 0.0
-    return20 = (close / closes[-21] - 1) * 100
+    window = closes[-80:]
+    if not all(math.isfinite(c) and c > 0.0 for c in window):
+        return None
+    close = window[-1]
+    ma20 = sum(window[-20:]) / 20
+    ma60 = sum(window[-60:]) / 60
+    ma20_5 = sum(window[-25:-5]) / 20
+    ma60_20 = sum(window[-80:-20]) / 60
+    prev21 = window[-21]
+    if not all(
+        math.isfinite(v) and v > 0.0
+        for v in (close, ma20, ma60, ma20_5, ma60_20, prev21)
+    ):
+        return None
+    ma20_slope5 = (ma20 / ma20_5 - 1) * 100
+    ma60_slope20 = (ma60 / ma60_20 - 1) * 100
+    return20 = (close / prev21 - 1) * 100
+    if not all(math.isfinite(v) for v in (ma20_slope5, ma60_slope20, return20)):
+        return None
     return (
         PUBLIC_BULL
         if (
@@ -287,10 +438,10 @@ def _confirmed_public_style(
 ) -> tuple[str, str | None, int]:
     if not raw_states:
         return PUBLIC_UNKNOWN, None, 0
-    latched = raw_states[0]
+    latched = PUBLIC_SIDEWAYS
     pending: str | None = None
     pending_days = 0
-    for raw in raw_states[1:]:
+    for raw in raw_states:
         if raw == latched:
             pending = None
             pending_days = 0

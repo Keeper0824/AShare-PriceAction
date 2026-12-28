@@ -1,8 +1,5 @@
 {
-  "watchlist": [
-    "002436",
-    "600552"
-  ],
+  "watchlist": [],
   "timeframe": "15m",
   "confirmation_timeframe": null,
   "bars": 180,
@@ -11,7 +8,7 @@
   "adjust": "qfq",
   "closed_bars_only": true,
   "beep_on_opportunity": true,
-  "reports_dir": "reports",
+  "reports_dir": "data/reports",
   "profile": "strict_single_cash_gate_405",
   "market_scan": {
     "timeframe": "1d",
@@ -80,7 +77,14 @@
     "ma_trailing_checkpoint": "14:45",
     "ma_trailing_activation": "tp1",
     "ma_trailing_replace_tp2": true,
-    "strategy_profile": "strict_single_cash_gate_405"
+    "strategy_profile": "strict_single_cash_gate_405",
+    "idle_cash_sweep_enabled": true,
+    "idle_cash_sweep_symbol": "511880",
+    "idle_cash_sweep_friction_bps": 20.0,
+    "idle_cash_sweep_fallback_ann_pct": 1.5,
+    "bear_sleeve_preset": "dual_cppi_v6_etf_f5",
+    "etf_slippage_bps": 3.0,
+    "etf_commission_rate": 0.0001
   },
   "rules": {
     "min_bars": 60,

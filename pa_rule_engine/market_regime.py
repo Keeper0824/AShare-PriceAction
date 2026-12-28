@@ -1,18 +1,33 @@
 from __future__ import annotations
 
 import bisect
+import math
 from collections import deque
 from dataclasses import asdict, dataclass
-from datetime import date
+from datetime import date, datetime
 from typing import Any, Iterable
+from zoneinfo import ZoneInfo
 
 from .config import MarketRegimeSettings
 from .models import Bar
+
+_CN_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _to_cn_naive(dt: datetime) -> datetime:
+    if dt.tzinfo is not None and dt.utcoffset() is not None:
+        return dt.astimezone(_CN_TZ).replace(tzinfo=None)
+    return dt
 
 NORMAL = "normal"
 TRANSITION = "transition"
 SYSTEMIC_BEAR = "systemic_bear"
 UNKNOWN = "unknown"
+
+# Institutional volatility-targeting overlay for TREND entries (strictly T-1 A500 20d realized annualized vol)
+TREND_VOL_TARGET_PCT = 18.0
+TREND_VOL_SCALE_FLOOR = 0.30
+TREND_VOL_WINDOW = 20
 
 _LABELS = {
     NORMAL: "正常",
@@ -34,7 +49,7 @@ class RegimePoint:
     state: str
     state_started: date
     available: bool
-    close: float
+    close: float | None
     entry_ma: float | None
     entry_ma_slope_pct: float | None
     entry_ma_blocked: bool
@@ -54,6 +69,8 @@ class RegimePoint:
     above_long_ma_streak: int
     transition_exit_ready: bool
     reason: str
+    a500_vol20_pct: float | None = None
+    trend_vol_scale: float = 1.0
 
     def to_dict(self) -> dict[str, Any]:
         value = asdict(self)
@@ -84,10 +101,15 @@ class A500SlowRegime:
         settings: MarketRegimeSettings,
     ) -> None:
         self.settings = settings
-        self.bars = tuple(
-            sorted((bar for bar in bars if bar.closed), key=lambda item: item.time)
+        ordered = sorted(
+            (bar for bar in bars if bar.closed),
+            key=lambda item: _to_cn_naive(item.time),
         )
-        self._dates = tuple(bar.time.date() for bar in self.bars)
+        by_date: dict[date, Bar] = {}
+        for bar in ordered:
+            by_date[_to_cn_naive(bar.time).date()] = bar
+        self.bars = tuple(by_date.values())
+        self._dates = tuple(_to_cn_naive(bar.time).date() for bar in self.bars)
         self._points = self._build_timeline()
 
     @property
@@ -99,17 +121,25 @@ class A500SlowRegime:
             return unknown_state(self.settings.proxy, "A500没有可用的已收盘日K")
         index = len(self._points) - 1
         if cutoff is not None:
-            index = bisect.bisect_right(self._dates, cutoff) - 1
+            norm_cutoff = (
+                _to_cn_naive(cutoff).date() if isinstance(cutoff, datetime) else cutoff
+            )
+            index = bisect.bisect_right(self._dates, norm_cutoff) - 1
         if index < 0:
             return unknown_state(self.settings.proxy, "信息截止日前没有A500日K")
         return self._payload(self._points[index])
 
     def effective_state(self, trade_date: date) -> dict[str, Any]:
-        index = bisect.bisect_left(self._dates, trade_date) - 1
+        norm_trade_date = (
+            _to_cn_naive(trade_date).date()
+            if isinstance(trade_date, datetime)
+            else trade_date
+        )
+        index = bisect.bisect_left(self._dates, norm_trade_date) - 1
         if index < 0:
             return unknown_state(self.settings.proxy, "交易日前没有A500状态")
         payload = self._payload(self._points[index])
-        payload["effective_trade_date"] = trade_date.isoformat()
+        payload["effective_trade_date"] = norm_trade_date.isoformat()
         return payload
 
     def _payload(self, point: RegimePoint) -> dict[str, Any]:
@@ -127,7 +157,16 @@ class A500SlowRegime:
         if not self.bars:
             return ()
         s = self.settings
-        closes = [float(bar.close) for bar in self.bars]
+        def _safe_close(val: Any) -> float:
+            if isinstance(val, bool) or val is None:
+                return math.nan
+            try:
+                fv = float(val)
+            except (TypeError, ValueError, OverflowError):
+                return math.nan
+            return fv if math.isfinite(fv) else math.nan
+
+        closes = [_safe_close(bar.close) for bar in self.bars]
         long_ma = _rolling_mean(closes, s.long_ma_period)
         normal_ma = _rolling_mean(closes, s.normal_ma_period)
         entry_ma = _rolling_mean(closes, s.entry_ma_period)
@@ -156,8 +195,10 @@ class A500SlowRegime:
                 entry_ma, index, s.short_ma_slope_lookback
             )
             drawdown = drawdowns[index]
-            available = all(
-                value is not None
+            close_val = closes[index]
+            close_valid = math.isfinite(close_val) and close_val > 0.0
+            available = close_valid and all(
+                value is not None and math.isfinite(float(value))
                 for value in (
                     ma_long,
                     ma_normal,
@@ -233,23 +274,24 @@ class A500SlowRegime:
             )
 
             previous = state
-            if state == SYSTEMIC_BEAR:
-                if recovery_confirmed:
-                    state = TRANSITION
-            elif state == TRANSITION:
-                if previous_long_ready and available and float(normal_slope) > 0:
-                    state = NORMAL
-                elif transition_ready:
-                    # Keep one session of confirmation, matching the old green-light date.
-                    pass
-                elif relapse_confirmed:
+            if available:
+                if state == SYSTEMIC_BEAR:
+                    if recovery_confirmed:
+                        state = TRANSITION
+                elif state == TRANSITION:
+                    if relapse_confirmed or confirmed:
+                        state = SYSTEMIC_BEAR
+                    elif previous_long_ready and transition_ready and float(normal_slope) > 0:
+                        state = NORMAL
+                    elif transition_ready:
+                        # Keep one session of confirmation, matching the old green-light date.
+                        pass
+                elif confirmed:
                     state = SYSTEMIC_BEAR
-            elif confirmed:
-                state = SYSTEMIC_BEAR
-            if state != previous:
-                state_started = trading_date
-                if previous == TRANSITION and state == NORMAL:
-                    last_bear_normal_index = index
+                if state != previous:
+                    state_started = trading_date
+                    if previous == TRANSITION and state == NORMAL:
+                        last_bear_normal_index = index
 
             reason = _reason(
                 state,
@@ -264,20 +306,24 @@ class A500SlowRegime:
                 fragile_bear=fragile_bear,
                 settings=s,
             )
+            vol20_pct = _rolling_annualized_vol_pct(closes, index, TREND_VOL_WINDOW)
+            trend_vol_scale = resolve_trend_vol_scale(vol20_pct)
             points.append(
                 RegimePoint(
                     date=trading_date,
-                    state=state if available else (state if points else UNKNOWN),
+                    state=state if available else UNKNOWN,
                     state_started=state_started,
                     available=available,
-                    close=round(closes[index], 6),
+                    close=_rounded(close_val),
                     entry_ma=_rounded(ma_entry),
                     entry_ma_slope_pct=_rounded(short_slope, 4),
                     entry_ma_blocked=bool(
                         s.enabled
                         and s.entry_ma_filter_enabled
+                        and close_valid
                         and ma_entry is not None
-                        and closes[index] < float(ma_entry)
+                        and math.isfinite(float(ma_entry))
+                        and close_val < float(ma_entry)
                     ),
                     ma120=_rounded(ma_long),
                     ma120_slope_pct=_rounded(long_slope, 4),
@@ -295,9 +341,11 @@ class A500SlowRegime:
                     above_long_ma_streak=above_streak,
                     transition_exit_ready=transition_ready,
                     reason=reason,
+                    a500_vol20_pct=_rounded(vol20_pct, 2),
+                    trend_vol_scale=round(trend_vol_scale, 4),
                 )
             )
-            previous_long_ready = transition_ready
+            previous_long_ready = bool(state == TRANSITION and transition_ready)
         return tuple(points)
 
 
@@ -307,11 +355,15 @@ def order_policy(
     score: int,
     raw_score: int | None,
     settings: MarketRegimeSettings,
+    *,
+    available: bool = True,
 ) -> tuple[bool, float, str]:
     """Return whether a new order is allowed and its position-size scale."""
 
     if not settings.enabled:
         return True, 1.0, "市场状态控制未启用"
+    if not available:
+        return False, 0.0, "A500状态数据不足，自动开仓保持关闭"
     if state == NORMAL:
         return True, 1.0, "正常市场，执行原策略"
     if state == SYSTEMIC_BEAR:
@@ -412,6 +464,8 @@ def unknown_state(proxy: str, reason: str) -> dict[str, Any]:
         "available": False,
         "entry_ma": None,
         "entry_ma_blocked": False,
+        "a500_vol20_pct": None,
+        "trend_vol_scale": 1.0,
         "state": UNKNOWN,
         "label": _LABELS[UNKNOWN],
         "color": _COLORS[UNKNOWN],
@@ -420,31 +474,97 @@ def unknown_state(proxy: str, reason: str) -> dict[str, Any]:
     }
 
 
+def _rolling_annualized_vol_pct(
+    closes: list[float], index: int, window: int = TREND_VOL_WINDOW
+) -> float | None:
+    if index < window:
+        return None
+    rets: list[float] = []
+    for k in range(index - window + 1, index + 1):
+        prev_c = closes[k - 1]
+        cur_c = closes[k]
+        if not (math.isfinite(prev_c) and math.isfinite(cur_c)) or prev_c <= 0 or cur_c <= 0:
+            return None
+        rets.append(cur_c / prev_c - 1.0)
+    if len(rets) < window:
+        return None
+    mean_r = sum(rets) / len(rets)
+    var = sum((r - mean_r) ** 2 for r in rets) / len(rets)
+    vol = math.sqrt(max(0.0, var)) * math.sqrt(242.0) * 100.0
+    return vol if math.isfinite(vol) else None
+
+
+def resolve_trend_vol_scale(
+    a500_vol20_pct: float | None,
+    *,
+    target_vol_pct: float = TREND_VOL_TARGET_PCT,
+    floor: float = TREND_VOL_SCALE_FLOOR,
+) -> float:
+    """Strictly T-1 causal volatility-targeting position scale for TREND entries."""
+    if a500_vol20_pct is None or not math.isfinite(a500_vol20_pct) or a500_vol20_pct <= target_vol_pct:
+        return 1.0
+    return max(floor, min(1.0, target_vol_pct / a500_vol20_pct))
+
+
 def _rolling_mean(values: list[float], period: int) -> list[float | None]:
     output: list[float | None] = [None] * len(values)
+    if period <= 0:
+        return output
     window: deque[float] = deque()
     total = 0.0
+    invalid_count = 0
     for index, value in enumerate(values):
+        is_valid = math.isfinite(value) and value > 0.0
         window.append(value)
-        total += value
+        if is_valid:
+            total += value
+        else:
+            invalid_count += 1
+        removed: float | None = None
         if len(window) > period:
-            total -= window.popleft()
-        if len(window) == period:
-            output[index] = total / period
+            removed = window.popleft()
+            if math.isfinite(removed) and removed > 0.0:
+                total -= removed
+            else:
+                invalid_count -= 1
+        if invalid_count == 0 and (
+            not math.isfinite(total)
+            or total <= 0.0
+            or (removed is not None and math.isfinite(removed) and removed > 1e9)
+        ):
+            total = sum(window)
+        if len(window) == period and invalid_count == 0 and math.isfinite(total):
+            mean_val = total / period
+            if math.isfinite(mean_val):
+                output[index] = mean_val
     return output
 
 
 def _rolling_drawdown(values: list[float], period: int) -> list[float | None]:
     output: list[float | None] = [None] * len(values)
+    if period <= 0:
+        return output
     window: deque[tuple[int, float]] = deque()
+    last_invalid = -1
     for index, value in enumerate(values):
+        while window and window[0][0] <= index - period:
+            window.popleft()
+        if not (math.isfinite(value) and value > 0.0):
+            last_invalid = index
+            continue
         while window and window[-1][1] <= value:
             window.pop()
         window.append((index, value))
-        while window and window[0][0] <= index - period:
-            window.popleft()
-        if index + 1 >= period and window:
-            output[index] = (value / window[0][1] - 1) * 100
+        if (
+            index + 1 >= period
+            and index - last_invalid >= period
+            and window
+            and math.isfinite(window[0][1])
+            and window[0][1] > 0.0
+        ):
+            dd = (value / window[0][1] - 1) * 100
+            if math.isfinite(dd):
+                output[index] = dd
     return output
 
 
@@ -455,9 +575,16 @@ def _slope_pct(
         return None
     current = moving_average[index]
     previous = moving_average[index - lookback]
-    if current is None or previous in (None, 0):
+    if (
+        current is None
+        or previous is None
+        or not math.isfinite(float(current))
+        or not math.isfinite(float(previous))
+        or float(previous) <= 0.0
+    ):
         return None
-    return (float(current) / float(previous) - 1) * 100
+    val = (float(current) / float(previous) - 1) * 100
+    return val if math.isfinite(val) else None
 
 
 def _reason(
@@ -498,4 +625,6 @@ def _reason(
 
 
 def _rounded(value: float | None, digits: int = 6) -> float | None:
-    return round(float(value), digits) if value is not None else None
+    if value is None or not math.isfinite(float(value)):
+        return None
+    return round(float(value), digits)
