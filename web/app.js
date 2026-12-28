@@ -85,12 +85,12 @@ function bindNavigation() {
 
 function switchView(view) {
   const titles = {
-    overview: ['账户总览', '资产净值、市场机会与风控一览'],
-    radar: ['市场雷达', '全市场日K扫描与单股分析'],
-    paper: ['交易中心', '资金管理、手动下单与持仓监控'],
-    orders: ['订单与成交', '成交明细、全部委托与系统日志'],
-    analytics: ['绩效分析', '净值走势、逐笔盈亏与回撤'],
-    settings: ['策略与系统设置', '策略切换、风控与系统参数'],
+    overview: ['账户总览', '资金盈亏、今日机会与风控状态一眼看清'],
+    radar: ['市场雷达', '扫描全市场找次日机会，也能单股体检'],
+    paper: ['交易中心', '查看资金、手动买卖与一键管持仓'],
+    orders: ['订单与成交', '成交账单、挂单状态和系统运行记录'],
+    analytics: ['绩效分析', '看看一共赚了多少、历史最大回落与熊市避险效果'],
+    settings: ['策略与系统设置', '切换运行策略，调整仓位、板块权限和手续费'],
   };
   state.activeView = view;
   $$('.nav-item').forEach(item => item.classList.toggle('active', item.dataset.view === view));
@@ -178,7 +178,7 @@ function renderHeader() {
   const { account, scan_status: status, engine, strategy_control: strategyControl } = state.data;
   const automatic = Boolean(strategyControl?.automatic_mode) || strategyControl?.active_key === AUTOMATIC_STRATEGY_KEY;
   setText('#activeStrategy', automatic ? '自动' : (engine.strategy_name || engine.profile || '规则策略'));
-  $('#strategyCard').title = `${Object.values(engine.strategy_stack || {}).join(' · ')} · 当前推荐：${strategyControl?.recommendation?.label || '暂无'}；${strategyControl?.recommendation?.reason || ''}`;
+  $('#strategyCard').title = `${Object.values(engine.strategy_stack || {}).join(' · ')} · 当前建议：${plainLanguage(strategyControl?.recommendation?.label || '暂无')}；${plainLanguage(strategyControl?.recommendation?.reason || '')}`;
   renderMarketRegime();
   renderRealtimeState();
   if (!state.savingAuto) {
@@ -314,12 +314,12 @@ function renderMarketRegime() {
   setText(
     '#marketRegimeMeta',
     isPureCashPause
-      ? 'A500 · 过热保护（纯空仓停开）'
+      ? '大盘(A500) · 过热休息（空仓等待）'
       : isBearSleeve
-        ? `A500 · 双引擎防御（上限${bearCppi.capPct}%）`
+        ? `大盘(A500) · 熊市避险（股票上限${bearCppi.capPct}%）`
         : regime.entry_ma_blocked
-          ? `A500 · 低于20日线（趋势停开）`
-          : `A500 · ${dateTag}`
+          ? `大盘(A500) · 低于20日线（趋势暂停）`
+          : `大盘(A500) · ${dateTag}`
   );
 
   const badge = $('#riskStateBadge');
@@ -330,28 +330,28 @@ function renderMarketRegime() {
   const bearInfo = engine.bear_cash_sleeve || {};
   const etfEnabled = Boolean(bearInfo.defensive_etf?.enabled);
   const heatHot = automatic && Boolean(bearInfo.heat_switch?.heat_hot || engine.dragon_ultrashort?.latest?.heat_hot);
-  const dragonParallelTag = heatHot && !isBearSleeve && !isPureCashPause ? ' + 并行龙头20%' : '';
+  const dragonParallelTag = heatHot && !isBearSleeve && !isPureCashPause ? ' + 同步抓热门龙头(2成仓)' : '';
   const policyText = !automatic
-    ? `手动模式 · ${control.active_label || strategyName(engine.execution_strategy_key)}`
+    ? `手动模式 · ${plainLanguage(control.active_label || strategyName(engine.execution_strategy_key))}`
     : isPureCashPause
-      ? '过热/扩散转弱保护 · 纯空仓观望'
+      ? '市场过热或转弱 · 暂时空仓观望'
       : isBearSleeve
         ? (heatHot
-          ? `熊市热盘切换 · 人气龙头超短（当前仓位上限 ${Math.round(bearCppi.capPct * 45 / 85)}%${etfEnabled ? ' · 余钱留国债/黄金ETF' : ''}）`
+          ? `熊市里短线转热 · 切人气龙头短线（股票上限 ${Math.round(bearCppi.capPct * 45 / 85)}%${etfEnabled ? '，余钱放国债/黄金ETF' : ''}）`
           : (etfEnabled
-            ? `熊市防守双引擎 · 国债+黄金ETF(85%逆波) / 恐慌反弹3天（股仓上限 ${bearCppi.capPct}%）`
-            : `熊市防守双引擎 · 稳健大盘25% / 恐慌反弹3天（总上限 ${bearCppi.capPct}%）`))
+            ? `熊市避险模式 · 85%闲钱买国债+黄金ETF，大跌恐慌时抄底反弹（股票上限 ${bearCppi.capPct}%）`
+            : `熊市避险模式 · 稳健大盘 + 恐慌抄底反弹（总上限 ${bearCppi.capPct}%）`))
         : regimeState === 'bear'
-          ? '熊市防御 · 进攻策略停开'
+          ? '大盘走熊 · 暂停买进攻股票'
           : regimeState === 'bull'
-            ? `牛市状态 · 趋势回调主力${dragonParallelTag}`
+            ? `大盘偏强 · 主跑趋势回调${dragonParallelTag}`
             : regimeState === 'sideways'
               ? regime.transition_active
-                ? '熊市后缓冲期 · 转熊市双引擎防守'
+                ? '刚走出熊市还在观察期 · 先用熊市避险'
                 : regime.entry_ma_blocked
-                  ? `低于20日均线 · 趋势停开，切换小市值反转(最多8只)${dragonParallelTag}`
-                  : `震荡状态 · 趋势回调主力（高分精选·上午买入）${dragonParallelTag}`
-              : '数据不足 · 暂停自动开仓';
+                  ? `大盘低于20日线 · 切小市值超跌反弹（最多8只）${dragonParallelTag}`
+                  : `大盘震荡 · 主跑趋势回调（只买上午达标股）${dragonParallelTag}`
+              : '大盘数据未齐 · 暂停自动开新仓';
   setText('#riskMarketPolicy', policyText);
   $('#riskMarketState').className = regimeState === 'bull' ? 'positive' : regimeState === 'sideways' ? 'warning-text' : regimeState === 'bear' ? 'negative' : '';
 }
@@ -377,11 +377,11 @@ function renderMetrics() {
   setText('#kpiDrawdown', `${num(p.max_drawdown_pct, 2)}%`);
   setText('#kpiProfitFactor', profitFactor(p.profit_factor));
   setText('#kpiWinRate', `${num(p.win_rate, 2)}%`);
-  setText('#kpiWinLoss', `胜 ${p.wins} / 负 ${p.losses}`);
+  setText('#kpiWinLoss', `赚 ${p.wins} 笔 / 亏 ${p.losses} 笔`);
   setText('#kpiCash', money(a.cash));
   const sweepInfo = engine.idle_cash_sweep || {};
   const sweepTag = sweepInfo.enabled
-    ? ` · 511880累计 ${signed(sweepInfo.total_earned || 0, 2)}元`
+    ? ` · 闲钱理财累计 ${signed(sweepInfo.total_earned || 0, 2)}元`
     : '';
   setText('#kpiCashRatio', `现金占比 ${num(p.cash_ratio, 1)}%${sweepTag}`);
   setText('#kpiPositions', a.position_count);
@@ -394,67 +394,67 @@ function renderMetrics() {
   if (pvolNode) {
     if (!automatic) {
       pvolNode.textContent = isBearSleeve
-        ? `手动熊市回撤控仓（上限 ${bearCppi.capPct}%）`
-        : '手动模式（未启用组合波动缩仓）';
+        ? `手动熊市模式 · 股票仓位上限 ${bearCppi.capPct}%`
+        : '手动模式（不自动按波动缩仓）';
       pvolNode.className = '';
     } else if (isBearSleeve) {
-      pvolNode.textContent = `熊市已启用回撤控仓（上限 ${bearCppi.capPct}%）`;
+      pvolNode.textContent = `熊市按回撤控仓（股票上限 ${bearCppi.capPct}%）`;
       pvolNode.className = bearCppi.capPct < 85 ? 'warning-text' : 'positive';
     } else if (pvol.plain_summary) {
-      pvolNode.textContent = pvol.plain_summary;
+      pvolNode.textContent = plainLanguage(pvol.plain_summary);
       pvolNode.className = pvol.status === 'scaled_down' ? 'warning-text' : (pvol.status === 'calm' ? 'positive' : '');
     } else {
-      pvolNode.textContent = '近20日平稳（新仓按 100% 执行）';
+      pvolNode.textContent = '近20天走势平稳（按原定仓位买）';
       pvolNode.className = '';
     }
   }
   const volScaleTag = automatic && !isBearSleeve && pvol.status === 'scaled_down' && pvol.scale_pct != null
-    ? ` · 波动缩仓至${Math.round(Number(pvol.scale_pct))}%`
+    ? ` · 波动偏大缩至${Math.round(Number(pvol.scale_pct))}%`
     : '';
   const etfDefEnabled = Boolean(engine.bear_cash_sleeve?.defensive_etf?.enabled);
   setText(
     '#riskMaxPosition',
     isBearSleeve
       ? (heatHot
-        ? '20%（熊市热盘龙头）'
-        : (etfDefEnabled ? '85%池（国债+黄金逆波）/ 15%（恐慌反弹）' : '18%（稳健大盘）/ 15%（恐慌反弹）'))
+        ? '单只最高20%（熊市短线龙头）'
+        : (etfDefEnabled ? '85%闲钱配国债+黄金ETF / 抄底单只上限15%' : '18%（稳健大盘）/ 15%（恐慌抄底）'))
       : isTrend
-        ? (automatic ? `15.4%（等权5只）· 龙头20%${volScaleTag}` : '19.2%（等权5只·手动）')
+        ? (automatic ? `主仓单只约15.4%（5只均分）· 龙头上限20%${volScaleTag}` : '单只约19.2%（5只均分·手动）')
         : isSmall
-          ? (automatic ? `9.5%（最多8只）· 龙头20%${volScaleTag}` : '11.9%（最多8只·手动）')
+          ? (automatic ? `主仓单只约9.5%（最多8只）· 龙头上限20%${volScaleTag}` : '单只约11.9%（最多8只·手动）')
           : isDragonMode
-            ? '25%（单跑龙头）'
+            ? '单只最高25%（单跑龙头）'
             : `${num(baseMaxPosPct, 2)}%`
   );
   setText(
     '#riskMaxCount',
     isBearSleeve
       ? (heatHot
-        ? (etfDefEnabled ? '龙头3只 + T+0防守ETF按需变现' : '龙头3只（旧稳健股照常持有）')
-        : (etfDefEnabled ? '2只防守ETF + 最多8只恐慌反弹' : '最多8只（熊市防守）'))
+        ? (etfDefEnabled ? '龙头最多3只 + 缺钱时当天卖避险ETF腾钱' : '龙头最多3只（旧稳健股照常持有）')
+        : (etfDefEnabled ? '2只避险ETF + 最多8只恐慌抄底股' : '最多8只（熊市防守）'))
       : isTrend
-        ? (automatic ? '趋势5只 + 并行龙头2只' : '趋势最多5只（手动）')
+        ? (automatic ? '趋势最多5只 + 热盘龙头2只' : '趋势最多5只（手动）')
         : isSmall
-          ? (automatic ? '小市值8只 + 并行龙头2只' : '小市值最多8只（手动）')
+          ? (automatic ? '小盘最多8只 + 热盘龙头2只' : '小盘最多8只（手动）')
           : isDragonMode
-            ? '最多3只（留≥25%备用资金）'
+            ? '最多3只（留至少25%备用金）'
             : `${state.data.settings.max_positions}只`
   );
   const activityOverlay = engine.activity_position_overlay || {};
   let activityText;
   if (isBearSleeve) {
     activityText = heatHot
-      ? `熊市热盘龙头上限 ${Math.round(bearCppi.capPct * 45 / 85)}%（近半年回撤 ${num(bearCppi.dd, 2)}%）`
+      ? `熊市短线龙头上限 ${Math.round(bearCppi.capPct * 45 / 85)}%（近半年最大回落 ${num(bearCppi.dd, 2)}%）`
       : (etfDefEnabled
-        ? `F5国债+黄金逆波防守（85%闲置资金）+ 恐慌反弹股仓上限 ${bearCppi.capPct}%（回撤 ${num(bearCppi.dd, 2)}%）`
-        : `按回撤动态控仓（上限 ${bearCppi.capPct}% · 稳健大盘占25% · 回撤 ${num(bearCppi.dd, 2)}%）`);
+        ? `85%闲钱放国债+黄金ETF避险，恐慌抄底股仓上限 ${bearCppi.capPct}%（近半年回落 ${num(bearCppi.dd, 2)}%）`
+        : `按回落自动控仓（上限 ${bearCppi.capPct}% · 稳健大盘占25% · 近半年回落 ${num(bearCppi.dd, 2)}%）`);
   } else if (automatic && activityOverlay.enabled) {
     const coreText = isSmall
-      ? '80%主仓（小市值最多8只×9.5%）'
-      : '80%主仓（趋势最多5只×15.4%等权）';
-    activityText = `${coreText} + 20%热盘机动龙头${heatHot ? '（已激活）' : '（待热盘）'}${volScaleTag}`;
+      ? '8成主仓（小盘最多8只，每只约9.5%）'
+      : '8成主仓（趋势最多5只，每只约15.4%）';
+    activityText = `${coreText} + 2成机动仓抓热门龙头${heatHot ? '（已启动）' : '（等短线转热）'}${volScaleTag}`;
   } else {
-    activityText = '手动模式（按单策略均等分仓或风控上限算仓）';
+    activityText = '手动模式（按单策略均分或上限算仓）';
   }
   setText('#riskActivitySizing', activityText);
   const f8 = engine.open_sentiment_brake || {};
@@ -466,10 +466,10 @@ function renderMetrics() {
       f8Node.className = '';
     } else if (f8Latest.summary && f8Latest.status && f8Latest.status !== 'pending') {
       const datePrefix = f8Latest.trading_date ? `${String(f8Latest.trading_date).slice(5)} · ` : '';
-      f8Node.textContent = `${datePrefix}${f8Latest.summary}`;
+      f8Node.textContent = `${datePrefix}${plainLanguage(f8Latest.summary)}`;
       f8Node.className = f8Latest.status === 'triggered' ? 'warning-text' : 'positive';
     } else {
-      f8Node.textContent = '待开盘检测（前7热门股不足3只高开减仓 · 低开超60%减半）';
+      f8Node.textContent = '开盘前自动检测（最热7股高开不足3只就减仓，多数低开就减半）';
       f8Node.className = '';
     }
   }
@@ -607,11 +607,11 @@ function positionExitGuide(p) {
       const bandPct = Number(etfInfo.rebal_band_pct || 15);
       const weights = etfInfo.latest_plan?.weights || {};
       const wVal = weights[p.symbol];
-      const wText = wVal != null ? `目标权 ${num(Number(wVal) * 100, 1)}%` : '60日逆波定权';
+      const wText = wVal != null ? `目标占比 ${num(Number(wVal) * 100, 1)}%` : '按稳健度自动配比';
       return {
-        col1: `T+0防守ETF · 不设-6%硬止损<br><small>${wText} · 免印花税</small>`,
-        col2: `总池偏离≥${bandPct}%调仓 · 切策略次日清<br><small>股票买入缺资时自动T+0变现</small>`,
-        merged: `T+0国债/黄金逆波防守（${wText}，不设-6%硬止损）<br><small>总池偏离≥${bandPct}%调仓 · 股票买入自动T+0变现 · 切主策略次日清仓</small>`,
+        col1: `当天可买卖避险ETF · 不设股票止损<br><small>${wText} · 免印花税</small>`,
+        col2: `比例偏差超${bandPct}%才调仓 · 换策略次日清<br><small>买股票缺钱时当天自动卖出变现</small>`,
+        merged: `国债/黄金避险ETF（${wText}，不设股票硬止损）<br><small>偏差超${bandPct}%才调仓 · 买股缺钱当天自动变现 · 切回股票策略次日卖清</small>`,
       };
     }
     if (sub === 'capitulation') {
@@ -739,15 +739,15 @@ function activityOrderText(order) {
     details.push(`近${order.activity_volume_recent_days || 7}日倍量${order.activity_volume_surge_days || 1}天`);
     if (order.activity_volume_surge_max_ratio) details.push(`最大${num(order.activity_volume_surge_max_ratio, 2)}倍`);
   }
-  const multTag = Math.abs(multiplier - 1) >= 0.005 ? ` · 原仓位×${num(multiplier, 2)}` : '';
-  return `<br><small title="${escapeHtml(details.join(' · '))}">${escapeHtml(order.activity_label)}${multTag}</small>`;
+  const multTag = Math.abs(multiplier - 1) >= 0.005 ? ` · 仓位调至${Math.round(multiplier * 100)}%` : '';
+  return `<br><small title="${escapeHtml(details.join(' · '))}">${escapeHtml(plainLanguage(order.activity_label))}${multTag}</small>`;
 }
 
 function renderTrades() {
   const trades = state.data.trades || [];
   $('#tradeHistory').innerHTML = trades.map(t => {
     const pnlCell = t.side === 'SELL'
-      ? `${signedMoney(t.realized_pnl)}${t.pnl_pct_equity != null ? `<br><small>占净值 ${signed(t.pnl_pct_equity, 2)}%</small>` : ''}`
+      ? `${signedMoney(t.realized_pnl)}${t.pnl_pct_equity != null ? `<br><small>占总资产 ${signed(t.pnl_pct_equity, 2)}%</small>` : ''}`
       : '—';
     return `<tr><td>${escapeHtml(formatTime(t.traded_at))}</td><td>${stockCell(t)}</td><td class="${t.side === 'BUY' ? 'positive' : 'negative'}">${sideName(t.side)}</td><td>${price(t.price)}</td><td>${finiteNum(t.quantity).toLocaleString()}</td><td>${money(t.gross_amount)}</td><td>${money(t.commission)}</td><td>${money(t.stamp_duty)}</td><td class="${signClass(t.realized_pnl)}">${pnlCell}</td><td>${escapeHtml(plainLanguage(t.reason))}</td></tr>`;
   }).join('') || emptyRow(10, '暂无成交记录');
@@ -755,7 +755,7 @@ function renderTrades() {
 
 function renderEvents() {
   const events = state.data.events || [];
-  $('#eventHistory').innerHTML = events.length ? events.map(event => `<div class="event-item ${safeClassToken(event.level)}"><span class="event-bullet"></span><div><strong>${escapeHtml(event.category)}</strong><p>${escapeHtml(plainLanguage(event.message))}</p></div><time>${escapeHtml(formatTime(event.created_at))}</time></div>`).join('') : `<div class="empty-state"><strong>暂无系统日志</strong></div>`;
+  $('#eventHistory').innerHTML = events.length ? events.map(event => `<div class="event-item ${safeClassToken(event.level)}"><span class="event-bullet"></span><div><strong>${escapeHtml(eventCategoryName(event.category))}</strong><p>${escapeHtml(plainLanguage(event.message))}</p></div><time>${escapeHtml(formatTime(event.created_at))}</time></div>`).join('') : `<div class="empty-state"><strong>暂无运行日志</strong></div>`;
 }
 
 function renderPaperAccount() {
@@ -868,37 +868,38 @@ function bearSleeveTelemetryHtml(bearInfo) {
   const defEtf = bearInfo.defensive_etf || {};
   const etfOn = Boolean(defEtf.enabled);
   const modeMap = {
-    dual: '稳健大盘 + 恐慌反弹',
+    dual: '稳健大盘 + 恐慌抄底',
     slow_bull: '稳健慢涨大盘股（占熊市仓位25%）',
-    capitulation: etfOn ? '百亿恐慌反弹（持3天）+ F5国债/黄金ETF' : '百亿恐慌反弹（持3天）',
-    defensive_etf: 'F5 国债+黄金逆波防守ETF（511010/518880）',
-    cash: etfOn ? 'F5 国债+黄金逆波防守ETF（511010/518880）' : '暂无好机会，空仓观望',
+    capitulation: etfOn ? '恐慌大跌抄底（拿3天）+ 国债/黄金避险ETF' : '恐慌大跌抄底（拿3天）',
+    defensive_etf: '国债+黄金避险ETF（511010 / 518880）',
+    cash: etfOn ? '国债+黄金避险ETF（511010 / 518880）' : '暂无好机会，先空仓观望',
   };
-  const modeLabel = modeMap[latest.active_mode] || (etfOn ? modeMap.defensive_etf : '等待收盘计算');
+  const modeLabel = modeMap[latest.active_mode] || (etfOn ? modeMap.defensive_etf : '等收盘后计算');
   const breadth = latest.market_breadth_ma20_pct != null ? `${num(latest.market_breadth_ma20_pct, 1)}%` : '—';
   const slowCnt = (latest.slow_bull_candidates || []).length;
   const capCnt = (latest.capitulation_candidates || []).length;
   const etfOpenCnt = Number(bearInfo.open_counts?.defensive_etf || Object.keys(defEtf.open_positions || {}).length || 0);
   const openTotal = Number(bearInfo.open_counts?.total || 0);
   const hs = bearInfo.heat_switch || {};
-  const coldTarget = etfOn ? 'F5国债黄金ETF/恐慌反弹' : '稳健大盘/恐慌反弹';
+  const coldTarget = etfOn ? '继续拿着国债/黄金ETF避险' : '稳健大盘/恐慌抄底';
   const heatText = hs.as_of
     ? (hs.heat_hot
-      ? `偏热（昨涨停${hs.prev_limit_up_count}/跌停${hs.prev_limit_down_count}/最高${hs.prev_max_streak}连板 → 熊市切人气龙头短线）`
-      : `偏冷（昨涨停${hs.prev_limit_up_count}/跌停${hs.prev_limit_down_count}/最高${hs.prev_max_streak}连板 → ${coldTarget}）`)
-    : '待收盘检测（昨涨停≥45、跌停≤8且≥3连板自动切短线龙头）';
+      ? `火热（昨涨停${hs.prev_limit_up_count}家 / 跌停${hs.prev_limit_down_count}家 / 最高${hs.prev_max_streak}连板 → 熊市切人气龙头短线）`
+      : `偏冷（昨涨停${hs.prev_limit_up_count}家 / 跌停${hs.prev_limit_down_count}家 / 最高${hs.prev_max_streak}连板 → ${coldTarget}）`)
+    : '等收盘检测（昨涨停≥45、跌停≤8且≥3连板才会切短线龙头）';
   let etfLine = '';
   if (etfOn) {
     const plan = defEtf.latest_plan || {};
     const weights = plan.weights || {};
-    const wEntries = Object.entries(weights).map(([k, v]) => `${k} ${num(Number(v) * 100, 1)}%`);
-    const wTxt = wEntries.length ? wEntries.join(' / ') : (defEtf.symbols || ['511010', '518880']).join('/');
-    etfLine = `<span><b>F5防守ETF</b> ${escapeHtml(wTxt)} · 已持 ${etfOpenCnt} 只（死区 ${num(defEtf.rebal_band_pct || 15, 0)}% · T+0免税）</span>`;
+    const etfLabel = code => ({ '511010': '国债ETF(511010)', '518880': '黄金ETF(518880)' })[code] || code;
+    const wEntries = Object.entries(weights).map(([k, v]) => `${etfLabel(k)} ${num(Number(v) * 100, 1)}%`);
+    const wTxt = wEntries.length ? wEntries.join(' / ') : (defEtf.symbols || ['511010', '518880']).map(etfLabel).join(' / ');
+    etfLine = `<span><b>避险ETF配置</b> ${escapeHtml(wTxt)} · 已持 ${etfOpenCnt} 只（偏差不到${num(defEtf.rebal_band_pct || 15, 0)}%不折腾 · 当天可买卖免税）</span>`;
   }
   const countsText = etfOn
-    ? `站上20日线比例 ${breadth} · 恐慌反弹 ${capCnt} 只 · 持仓 ${openTotal}`
-    : `站上20日线比例 ${breadth} · 稳健大盘 ${slowCnt} / 恐慌反弹 ${capCnt} · 持仓 ${openTotal}`;
-  return `<div class="bear-sleeve-telemetry"><span><b>熊市股仓上限</b> ${capPct}%（近半年回撤 ${num(dd, 2)}%）</span><span><b>当前子策略</b> ${escapeHtml(modeLabel)}</span><span><b>全市场宽度</b> ${escapeHtml(countsText)}</span>${etfLine}<span><b>短线热度</b> ${escapeHtml(heatText)}</span></div>`;
+    ? `站上20日线股票占比 ${breadth} · 恐慌抄底备选 ${capCnt} 只 · 当前持仓 ${openTotal} 只`
+    : `站上20日线股票占比 ${breadth} · 稳健大盘 ${slowCnt} / 恐慌抄底 ${capCnt} · 当前持仓 ${openTotal} 只`;
+  return `<div class="bear-sleeve-telemetry"><span><b>熊市股票上限</b> ${capPct}%（按近半年回落 ${num(dd, 2)}% 自动调节）</span><span><b>当前子模式</b> ${escapeHtml(modeLabel)}</span><span><b>市场温度</b> ${escapeHtml(countsText)}</span>${etfLine}<span><b>短线热度</b> ${escapeHtml(heatText)}</span></div>`;
 }
 
 function dragonTelemetryHtml(dragonInfo, bearInfo) {
@@ -912,9 +913,9 @@ function dragonTelemetryHtml(dragonInfo, bearInfo) {
   const iceCnt = (latest.ice_candidates || []).length;
   const fyCnt = (latest.first_yin_candidates || []).length;
   const statusTxt = latest.as_of
-    ? (hot ? `已激活（昨涨停${lu}/跌停${ld}/最高${st}连板）` : `未达热盘（昨涨停${lu}/跌停${ld}/最高${st}连板）`)
-    : '待收盘检测（昨涨停≥45、跌停≤8且≥3连板）';
-  return `<div class="bear-sleeve-telemetry"><span><b>热盘并行状态</b> ${escapeHtml(statusTxt)}</span><span><b>盘后备选池</b> 大跌转暖 ${iceCnt} 只 / 龙头回调 ${fyCnt} 只（上限 ${finiteNum(dragonInfo.max_candidates, 16)} 只）</span><span><b>仓位配额</b> 平时热盘 20%(最多2只) · 熊市热盘最高 45%(最多3只)</span><span><b>卖出规则</b> -7%止损 · 封板继续拿 · 早午盘炸板规则 · 满3天按强弱时间点走</span></div>`;
+    ? (hot ? `短线够热，已启动（昨涨停${lu}家 / 跌停${ld}家 / 最高${st}连板）` : `短线偏冷，暂不出手（昨涨停${lu}家 / 跌停${ld}家 / 最高${st}连板）`)
+    : '等收盘检测（昨涨停≥45、跌停≤8且≥3连板才会启动）';
+  return `<div class="bear-sleeve-telemetry"><span><b>短线热盘状态</b> ${escapeHtml(statusTxt)}</span><span><b>次日候补名单</b> 冰点转暖 ${iceCnt} 只 / 龙头回调 ${fyCnt} 只（最多选前 ${finiteNum(dragonInfo.max_candidates, 8)} 只）</span><span><b>资金配额</b> 平时热盘占2成（最多2只）· 熊市热盘最高4.5成（最多3只）</span><span><b>卖出纪律</b> 跌7%硬止损 · 封死涨停继续拿 · 炸板按时间卖 · 满3天没板走</span></div>`;
 }
 
 function renderStrategyControl() {
@@ -933,7 +934,7 @@ function renderStrategyControl() {
   const box = $('#strategyRecommendation');
   box.classList.toggle('pause', !recommendation.key);
   box.classList.toggle('defensive', recommendation.key === 'bear_cash_sleeve');
-  const recommendationTitle = recommendation.title || (recommendation.key ? `总策略建议：${recommendation.label}` : (recommendation.label || '暂不推荐'));
+  const recommendationTitle = plainLanguage(recommendation.title || (recommendation.key ? `总策略建议：${recommendation.label}` : (recommendation.label || '暂不推荐')));
   box.innerHTML = `<strong>${escapeHtml(recommendationTitle)}</strong><p>${escapeHtml(plainLanguage(recommendation.reason || '暂无可靠推荐理由'))}</p>`;
   const openDetails = new Set($$('#strategyCards .strategy-details[open]').map(el => el.dataset.key));
   const cards = (control.strategies || []).filter(item => item.key !== AUTOMATIC_STRATEGY_KEY).map(item => {
@@ -1163,7 +1164,7 @@ async function setAuto(enabled) {
       await waitForDashboardRefresh();
       return;
     }
-    toast(enabled ? '自动交易已启用' : '自动开仓已暂停', enabled ? `已从最新榜单创建 ${result.created || 0} 笔条件单；盘中每10秒检查，收盘后自动重扫。` : '现有持仓与挂单会保留，暂停期间不再触发自动开新仓及 F5 防守 ETF 自动调仓（已持仓的风控止损与策略退出单仍继续保护）。', 'success');
+    toast(enabled ? '自动交易已开启' : '自动开仓已暂停', enabled ? `已从最新榜单生成 ${result.created || 0} 笔挂单；盘中每10秒盯盘，收盘后自动重扫。` : '现有持仓与挂单都保留，暂停期间不会自动买新股，也不会自动调仓避险ETF（手里股票的止损与退出保护照常生效）。', 'success');
     await waitForDashboardRefresh();
   } catch (error) {
     if (toggle) toggle.checked = !enabled;
@@ -1744,7 +1745,25 @@ function profitFactor(value){ if(value==null||value===''||typeof value==='boolea
 function sideName(side){ return side==='BUY'?'买入':'卖出'; }
 function statusName(status){ return ({NEW:'新建',PENDING:'待触发',FILLED:'已成交',CANCELLED:'已撤销',EXPIRED:'已过期',REJECTED:'已拒绝'})[status]||status; }
 function orderTypeName(type){ return ({MARKET:'下次开盘执行',STOP:'策略条件单',LIMIT:'普通限价单',CONDITION_UP:'上涨触发条件单',CONDITION_DOWN:'下跌触发条件单'})[type]||type; }
-function sourceName(source){ return ({MANUAL:'手动',AUTO_SIGNAL:'规则信号',RISK_ENGINE:'风控退出',ROUTE_EXIT:'策略切换退出',BEAR_SLEEVE_EXIT:'熊市空窗退出',DRAGON_ULTRASHORT_EXIT:'人气龙头退出',CROWDING_EXIT:'抱团龙头退出',VOLUME_STAGNATION_EXIT:'放量滞涨止盈',TREND_PROFIT_TRAIL:'趋势盈利保护'})[source]||source; }
+function sourceName(source){ return ({MANUAL:'手动',AUTO_SIGNAL:'自动选股',RISK_ENGINE:'止损/风控卖出',ROUTE_EXIT:'换策略卖出',BEAR_SLEEVE_EXIT:'熊市到期卖出',DRAGON_ULTRASHORT_EXIT:'热门龙头卖出',CROWDING_EXIT:'抱团龙头卖出',VOLUME_STAGNATION_EXIT:'放量滞涨止盈',TREND_PROFIT_TRAIL:'盈利回落锁利'})[source]||source; }
+function eventCategoryName(cat){
+  const key = String(cat || '').toUpperCase();
+  return ({
+    ACCOUNT: '账户收尾',
+    CASH_SWEEP: '闲钱理财',
+    CORP_ACTION: '分红送转',
+    ORDER: '挂单变动',
+    TRADE: '成交记录',
+    RISK: '风控提醒',
+    SCAN: '全市场扫描',
+    SIGNAL: '选股信号',
+    STRATEGY: '策略切换',
+    MARKET: '大盘状态',
+    QUOTE: '行情状态',
+    SYSTEM: '系统运行',
+    ETF: '避险ETF',
+  })[key] || cat || '系统';
+}
 function supportsDeferredOrders(){
   return Boolean(
     state.data?.capabilities?.deferred_order_matching &&
@@ -1780,20 +1799,42 @@ function plainLanguage(value){
     .replace(/volume_dynamic/gi,'量价共振')
     .replace(/barbwire/gi,'窄幅震荡')
     .replace(/原始分/g,'基础评分')
-    .replace(/结构止损/g,'近期低点保护价')
+    .replace(/结构止损/g,'近期低点止损价')
     .replace(/量比/g,'成交量倍数')
     .replace(/(?<!历史)最大回撤/g,'历史最大下跌')
     .replace(/Level-1/gi,'秒级快照')
+    .replace(/VWAP/gi,'分时均价线')
+    .replace(/\bT-1\b/g,'前一个交易日')
+    .replace(/(\d+(?:\.\d+)?)bp\b/gi,'万分之$1')
+    .replace(/由F5国债\+黄金ETF（([^）]+)）逆波防守/g,'按稳健比例放进国债和黄金ETF（$1）避险')
+    .replace(/F5\s*国债\+黄金逆波防守ETF/g,'国债+黄金避险ETF')
+    .replace(/F5\s*国债\+黄金ETF/g,'国债+黄金避险ETF')
+    .replace(/F5防守ETF/g,'国债/黄金避险ETF')
+    .replace(/以\s*T\+0\s*国债ETF（511010）\+\s*黄金ETF（518880）按近\s*60\s*日波动率倒数风险平价打底（替代原选股慢牛）/g,'用当天可买卖的国债ETF（511010）和黄金ETF（518880）避险打底，谁更稳、走势更强就多配谁')
+    .replace(/按近\s*60\s*日波动率倒数风险平价打底（替代原选股慢牛）/g,'谁更稳、走势更强就多配谁来避险打底')
+    .replace(/\+¥-/g,'-¥')
+    .replace(/逆波防守/g,'按稳健度配比避险')
+    .replace(/逆波定权/g,'按波动自动配比')
+    .replace(/风险平价/g,'按波动稳健配比')
+    .replace(/趋势未保本总风险敞口门控/g,'趋势总止损风险控制')
+    .replace(/日终闲置现金增强\(511880\/实盘511880,\s*([^)]+)\)/g,'收盘后闲钱理财计息（银华日利 511880，$1）')
+    .replace(/日终闲置现金增强/g,'收盘后闲钱理财计息')
+    .replace(/盘后独立账户收尾完成（([^）]+)）/g,'今日盘后对账收尾完成（$1）')
+    .replace(/，与全市场扫描解耦/g,'，不受选股扫描卡顿影响')
+    .replace(/250日回撤=/g,'近一年高点回落 ')
+    .replace(/斜率=/g,'走势方向 ')
+    .replace(/FRONT4/gi,'前4排精选')
+    .replace(/PEER_RES/gi,'同板块涨停共振')
     .replace(/\brange\b/gi,'横盘')
     .replace(/\bbull\b/gi,'牛市')
     .replace(/\bbear\b/gi,'熊市')
     .replace(/横截面/g,'全市场排名')
     .replace(/周频/g,'每周一次')
-    .replace(/CPPI回撤安全垫/gi,'账户回撤降仓保护')
-    .replace(/CPPI上限/gi,'熊市仓位上限')
+    .replace(/CPPI回撤安全垫/gi,'按回落自动降仓保护')
+    .replace(/CPPI上限/gi,'熊市股票仓位上限')
     .replace(/CPPI/gi,'动态控仓')
-    .replace(/市场宽度/g,'上涨股占比')
-    .replace(/保持现金/g,'暂停新开仓')
+    .replace(/市场宽度/g,'上涨股票占比')
+    .replace(/保持现金/g,'暂停买新股')
     .replace(/弱势横盘现金/g,'弱势横盘熊市风险防御')
     .replace(/隐藏过渡：现金/g,'熊市恢复缓冲期（防御）')
     .replace(/：现金/g,'：存在熊市风险');

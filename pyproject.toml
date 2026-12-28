@@ -5,7 +5,9 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "pa-rule-engine"
 version = "0.2.0"
-description = "Deterministic Price Action scanner with paper-trading dashboard"
+description = "Deterministic A-share rule-based scanner, paper-trading engine, and local web dashboard"
+readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.11"
 dependencies = ["requests>=2.31", "curl_cffi>=0.13", "baostock>=0.9.3", "akshare==1.18.64", "tzdata>=2024.1"]
 

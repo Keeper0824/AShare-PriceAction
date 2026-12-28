@@ -1,0 +1,26 @@
+PA Rule Engine
+Copyright (C) 2026 PA Rule Engine Contributors
+
+Primary License: GNU General Public License v3.0 (GPL-3.0)
+See the LICENSE file in the repository root for the full text of GNU GPL v3.0.
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+Historical Apache-2.0 Attribution:
+Portions of the repository's initial commit (90bf963) were originally created
+under the Apache License, Version 2.0. The verbatim Apache-2.0 text is
+preserved in LICENSE-APACHE in accordance with Section 4 of the Apache License,
+Version 2.0. Combined distributions and all subsequent code are licensed under
+GNU GPL v3.0.
+
+Simulation & Non-Advisory Notice:
+This software operates strictly as a local paper-trading and research engine.
+It contains no live brokerage connectivity and does not provide financial or
+investment advice.
