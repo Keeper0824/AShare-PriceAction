@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="light">
-  <title>PA Rule · 智能交易控制台</title>
+  <title>PA Rule · A股模拟交易看板</title>
   <link rel="stylesheet" href="/styles.css?v=20261209-c2f5">
 </head>
 <body>
@@ -27,7 +27,7 @@
     <aside class="sidebar">
       <div class="brand">
         <div class="brand-mark"><span>PA</span></div>
-        <div><strong>Rule Pilot</strong><small>价格行为控制台</small></div>
+        <div><strong>PA Rule</strong><small>A股规则模拟交易台</small></div>
       </div>
       <nav class="side-nav">
         <button class="nav-item active" data-view="overview"><svg><use href="#i-grid"/></svg><span>总览</span></button>
@@ -39,7 +39,7 @@
       </nav>
       <div class="sidebar-note">
         <svg><use href="#i-shield"/></svg>
-        <div><strong>零实盘权限</strong><p>系统没有真实券商接口，所有委托仅写入本地模拟数据库。</p></div>
+        <div><strong>纯本地模拟，不连实盘</strong><p>没有接入真实券商，所有买卖都只记在本地模拟账本里。</p></div>
       </div>
       <div class="sidebar-user">
         <div class="avatar">T</div>
@@ -52,14 +52,14 @@
       <header class="topbar">
         <div class="page-heading">
           <button id="mobileMenu" class="icon-btn mobile-only"><span>☰</span></button>
-          <div><h1 id="pageTitle">账户总览</h1><p id="pageSubtitle">资产净值、市场机会与风控一览</p></div>
+          <div><h1 id="pageTitle">账户总览</h1><p id="pageSubtitle">资金盈亏、今日机会与风控状态一眼看清</p></div>
         </div>
         <div class="top-actions">
-          <div class="strategy-state" id="strategyCard" title="当前运行策略"><div><small>当前策略</small><strong id="activeStrategy">读取中</strong></div></div>
-          <div class="market-state regime-normal" id="marketRegimeCard" title="A500大盘天气状态"><span class="state-dot"></span><div><small id="marketRegimeMeta">A500 · 日K</small><strong id="marketRegimeText">读取中</strong></div></div>
-          <div class="market-state quote-state quote-loading" id="quoteStateCard" title="腾讯主用、东方财富备用行情快照"><span class="state-dot"></span><div><small id="quoteStateMeta">实时行情 · 3秒</small><strong id="quoteStateText">连接中</strong></div></div>
-          <label class="auto-control" title="启用后，盘中每10秒盯盘撮合，收盘后自动扫股建单">
-            <span><small>规则自动交易</small><strong id="autoText">已暂停</strong></span>
+          <div class="strategy-state" id="strategyCard" title="当前正在运行的策略模式"><div><small>当前模式</small><strong id="activeStrategy">读取中</strong></div></div>
+          <div class="market-state regime-normal" id="marketRegimeCard" title="按中证A500判断当前大盘强弱"><span class="state-dot"></span><div><small id="marketRegimeMeta">大盘(A500)</small><strong id="marketRegimeText">读取中</strong></div></div>
+          <div class="market-state quote-state quote-loading" id="quoteStateCard" title="实时行情连接状态（腾讯主用、东方财富备用）"><span class="state-dot"></span><div><small id="quoteStateMeta">实时行情 · 3秒刷新</small><strong id="quoteStateText">连接中</strong></div></div>
+          <label class="auto-control" title="打开后，盘中每10秒自动盯盘买卖，收盘后自动扫全市场找次日机会">
+            <span><small>自动买卖</small><strong id="autoText">已暂停</strong></span>
             <input id="autoToggle" type="checkbox"><i></i>
           </label>
           <button class="button secondary" id="refreshBtn"><svg><use href="#i-refresh"/></svg>刷新</button>
@@ -76,11 +76,11 @@
           <article class="metric-card accent-purple"><div class="metric-head"><span>总资产</span><i>¥</i></div><strong id="kpiEquity">¥0.00</strong><small id="kpiEquitySub">初始资金 ¥0.00</small><div class="mini-trend up"></div></article>
           <article class="metric-card"><div class="metric-head"><span>累计收益</span><i class="green">↗</i></div><strong id="kpiPnl">¥0.00</strong><small id="kpiReturn">收益率 0.00%</small></article>
           <article class="metric-card"><div class="metric-head"><span>历史最大下跌</span><i class="red">⌁</i></div><strong id="kpiDrawdown">0.00%</strong><small>账户曾从高点最多跌多少</small></article>
-          <article class="metric-card"><div class="metric-head"><span>赚亏金额比</span><i class="purple">⌘</i></div><strong id="kpiProfitFactor">—</strong><small>盈利总额 / 亏损总额</small></article>
-          <article class="metric-card"><div class="metric-head"><span>胜率</span><i class="green">◎</i></div><strong id="kpiWinRate">0.00%</strong><small id="kpiWinLoss">胜 0 / 负 0</small></article>
-          <article class="metric-card"><div class="metric-head"><span>可用资金</span><i class="blue">◫</i></div><strong id="kpiCash">¥0.00</strong><small id="kpiCashRatio">现金占比 100%</small></article>
+          <article class="metric-card"><div class="metric-head"><span>赚亏金额比</span><i class="purple">⌘</i></div><strong id="kpiProfitFactor">—</strong><small>总盈利 ÷ 总亏损，越大越好</small></article>
+          <article class="metric-card"><div class="metric-head"><span>胜率</span><i class="green">◎</i></div><strong id="kpiWinRate">0.00%</strong><small id="kpiWinLoss">赚 0 笔 / 亏 0 笔</small></article>
+          <article class="metric-card"><div class="metric-head"><span>可用现金</span><i class="blue">◫</i></div><strong id="kpiCash">¥0.00</strong><small id="kpiCashRatio">现金占比 100%</small></article>
           <article class="metric-card"><div class="metric-head"><span>当前持仓</span><i class="purple">▥</i></div><strong id="kpiPositions">0</strong><small id="kpiMarketValue">持仓市值 ¥0.00</small></article>
-          <article class="metric-card"><div class="metric-head"><span>待触发订单</span><i class="orange">⌛</i></div><strong id="kpiPending">0</strong><small>到价自动触发成交</small></article>
+          <article class="metric-card"><div class="metric-head"><span>等待成交</span><i class="orange">⌛</i></div><strong id="kpiPending">0</strong><small>到了设定价格自动成交</small></article>
         </div>
 
         <div class="dashboard-grid main-charts">
@@ -98,106 +98,106 @@
 
         <div class="dashboard-grid insight-row">
           <article class="panel radar-summary">
-            <div class="panel-head"><div><h2>A股日K雷达</h2><p id="scanTimeText">尚未扫描</p></div><button class="text-button" data-goto="radar">查看全部 <svg><use href="#i-arrow"/></svg></button></div>
-            <div class="radar-stat-grid"><div><small>完整股票池</small><strong id="radarUniverse">0</strong></div><div><small>成功读取日线</small><strong id="radarAnalyzed">0</strong></div><div><small>合格机会</small><strong id="radarConfirmed">0</strong></div><div><small>数据失败</small><strong id="radarErrors">0</strong></div></div>
+            <div class="panel-head"><div><h2>每日选股雷达</h2><p id="scanTimeText">尚未扫描</p></div><button class="text-button" data-goto="radar">查看全部 <svg><use href="#i-arrow"/></svg></button></div>
+            <div class="radar-stat-grid"><div><small>扫描股票池</small><strong id="radarUniverse">0</strong></div><div><small>读到行情</small><strong id="radarAnalyzed">0</strong></div><div><small>达标机会</small><strong id="radarConfirmed">0</strong></div><div><small>获取失败</small><strong id="radarErrors">0</strong></div></div>
             <div class="top-signal-preview" id="topSignalPreview"></div>
           </article>
           <article class="panel risk-panel">
-            <div class="panel-head"><div><h2>风控状态</h2><p>大盘天气与仓位上限控制</p></div><span class="safe-badge regime-normal" id="riskStateBadge"><svg><use href="#i-shield"/></svg><b>正常</b></span></div>
-            <div class="risk-meter"><div class="risk-ring" id="riskRing"><span id="riskUsage">0%</span></div><div><strong>仓位使用率</strong><p>按单笔风险和单票上限自动控制买多少。</p></div></div>
-            <ul class="risk-list"><li><span>A500市场状态</span><strong id="riskMarketState">读取中</strong></li><li><span>当前开仓规则</span><strong id="riskMarketPolicy">等待状态</strong></li><li><span>账户波动控仓</span><strong id="riskVolControl">读取中</strong></li><li><span>早盘开盘情绪风控</span><strong id="riskOpenSentiment">待开盘检测</strong></li><li><span>当前仓位分配</span><strong id="riskActivitySizing">读取中</strong></li><li><span>单笔风险</span><strong id="riskPerTrade">1.00%</strong></li><li><span>单票上限</span><strong id="riskMaxPosition">15.4%等权 / 20%龙头</strong></li><li><span>最大持仓</span><strong id="riskMaxCount">趋势5只 / 小市值8只 + 龙头2只</strong></li></ul>
+            <div class="panel-head"><div><h2>风控状态</h2><p>大盘冷暖与仓位护栏</p></div><span class="safe-badge regime-normal" id="riskStateBadge"><svg><use href="#i-shield"/></svg><b>正常</b></span></div>
+            <div class="risk-meter"><div class="risk-ring" id="riskRing"><span id="riskUsage">0%</span></div><div><strong>当前已用仓位</strong><p>系统会按账户波动、大盘冷暖和单只上限自动控仓。</p></div></div>
+            <ul class="risk-list"><li><span>大盘状态(A500)</span><strong id="riskMarketState">读取中</strong></li><li><span>当前买股规则</span><strong id="riskMarketPolicy">等待状态</strong></li><li><span>账户波动控仓</span><strong id="riskVolControl">读取中</strong></li><li><span>早盘情绪把关</span><strong id="riskOpenSentiment">待开盘检测</strong></li><li><span>资金怎么分配</span><strong id="riskActivitySizing">读取中</strong></li><li><span>单笔亏损预算</span><strong id="riskPerTrade">1.00%</strong></li><li><span>单只最高仓位</span><strong id="riskMaxPosition">主仓约15% / 龙头上限20%</strong></li><li><span>最多同时持有</span><strong id="riskMaxCount">趋势5只 / 小盘8只 + 龙头2只</strong></li></ul>
           </article>
         </div>
 
         <article class="panel table-panel">
-          <div class="panel-head"><div><h2>当前持仓</h2><p>实时盈亏、止损保护与止盈目标</p></div><button class="text-button" data-goto="paper">管理持仓 <svg><use href="#i-arrow"/></svg></button></div>
-          <div class="table-scroll"><table><thead><tr><th>股票</th><th>数量</th><th>成本价</th><th>最新价</th><th>市值</th><th>浮动盈亏</th><th>保护价</th><th>第一 / 第二盈利目标</th><th>策略</th></tr></thead><tbody id="overviewPositions"></tbody></table></div>
+          <div class="panel-head"><div><h2>当前持仓</h2><p>实时盈亏、止损线和卖出计划</p></div><button class="text-button" data-goto="paper">去管理持仓 <svg><use href="#i-arrow"/></svg></button></div>
+          <div class="table-scroll"><table><thead><tr><th>股票</th><th>数量</th><th>成本价</th><th>最新价</th><th>市值</th><th>浮动盈亏</th><th>止损保护价</th><th>卖出 / 止盈计划</th><th>来源策略</th></tr></thead><tbody id="overviewPositions"></tbody></table></div>
         </article>
       </section>
 
       <section class="view" id="view-radar">
         <div class="section-toolbar">
-            <div><h2>市场雷达</h2><p>扫描全市场日K，挑出符合当前策略的候选股</p></div>
-          <div class="toolbar-actions"><button class="button secondary" id="syncSignalsBtn">同步为条件单</button><button class="button primary" id="radarScanBtn"><svg><use href="#i-play"/></svg>重新扫描</button></div>
+            <div><h2>市场雷达</h2><p>收盘后扫描全市场，挑出符合规则的次日备选股</p></div>
+          <div class="toolbar-actions"><button class="button secondary" id="syncSignalsBtn">一键生成挂单</button><button class="button primary" id="radarScanBtn"><svg><use href="#i-play"/></svg>重新扫描</button></div>
         </div>
         <div class="scan-metrics" id="scanMetricCards"></div>
         <article class="panel signal-panel">
-          <div class="panel-head"><div><h2>候选机会</h2><p>自带入场价、止损价和止盈目标的合格标的</p></div><span class="filter-pill">只做多 · 排除涨跌停</span></div>
+          <div class="panel-head"><div><h2>次日备选机会</h2><p>自带买点参考价、止损线和卖出计划的达标股票</p></div><span class="filter-pill">只做上涨 · 避开涨跌停</span></div>
           <div class="signal-grid" id="signalGrid"></div>
         </article>
         <article class="panel analyze-panel">
-          <div class="panel-head"><div><h2>单股分析</h2><p>查任意一只A股的形态评分和买卖计划</p></div></div>
-          <form class="analyze-form" id="analyzeForm"><div class="input-with-icon"><svg><use href="#i-search"/></svg><input id="analyzeSymbol" maxlength="12" placeholder="输入6位股票代码，例如 600519" required></div><select id="analyzeTimeframe"><option value="1d">日K</option><option value="60m">60分钟</option><option value="15m">15分钟</option></select><button class="button primary" type="submit">开始分析</button></form>
-          <div class="analysis-result" id="analysisResult"><div class="empty-state"><span>⌁</span><strong>等待输入股票代码</strong><p>输入代码查看评分、阻断原因和完整交易计划。</p></div></div>
+          <div class="panel-head"><div><h2>单股体检</h2><p>输入代码，看看这只股票为什么能买或为什么被拦下</p></div></div>
+          <form class="analyze-form" id="analyzeForm"><div class="input-with-icon"><svg><use href="#i-search"/></svg><input id="analyzeSymbol" maxlength="12" placeholder="输入6位股票代码，例如 600519" required></div><select id="analyzeTimeframe"><option value="1d">日线</option><option value="60m">60分钟</option><option value="15m">15分钟</option></select><button class="button primary" type="submit">开始体检</button></form>
+          <div class="analysis-result" id="analysisResult"><div class="empty-state"><span>⌁</span><strong>输入一只股票试试</strong><p>查看评分、拦截原因和完整的买卖计划。</p></div></div>
         </article>
       </section>
 
       <section class="view" id="view-paper">
         <div class="dashboard-grid paper-layout">
           <article class="panel order-ticket">
-            <div class="panel-head"><div><h2>手动下单</h2><p>支持普通限价单和涨跌条件单，开盘时段自动撮合</p></div><span class="paper-label" id="orderModeBadge">普通限价</span></div>
+            <div class="panel-head"><div><h2>手动下单</h2><p>手动买的股票和自动策略分开管，换策略绝不误卖</p></div><span class="paper-label" id="orderModeBadge">普通限价</span></div>
             <form id="orderForm" class="ticket-form">
               <div class="side-tabs"><label><input type="radio" name="side" value="BUY" checked><span>买入</span></label><label><input type="radio" name="side" value="SELL"><span>卖出</span></label></div>
-              <label>委托方式<select id="orderType"><option value="LIMIT">普通限价单</option><option value="CONDITION_UP">价格条件单：涨到或高于</option><option value="CONDITION_DOWN">价格条件单：跌到或低于</option></select><small class="field-help" id="orderTypeHint">买入限价高于或等于现价时，可在交易时段立即成交。</small></label>
-              <label>股票代码<div class="quote-input"><input id="orderSymbol" maxlength="12" placeholder="600519" required><button type="button" id="quoteBtn">获取实时价</button></div></label>
-              <div class="form-row"><label><span id="orderPriceLabel">限价</span><input id="orderPrice" type="number" min="0.001" step="0.001" placeholder="0.000" required></label><label>数量（股）<input id="orderQuantity" type="number" min="1" step="1" value="100" required></label></div>
-              <div class="form-row"><label>保护价<input id="orderStop" type="number" min="0" step="0.001" placeholder="可选"></label><label>第一盈利目标<input id="orderTarget1" type="number" min="0" step="0.001" placeholder="可选"></label></div>
-              <label>第二盈利目标<input id="orderTarget2" type="number" min="0" step="0.001" placeholder="可选"></label>
-              <div class="ticket-estimate"><span>预估金额</span><strong id="orderEstimate">¥0.00</strong><small>未成交不扣款；成交时计入滑点与佣金</small></div>
+              <label>下单方式<select id="orderType"><option value="LIMIT">普通限价单（按你设的价格买卖）</option><option value="CONDITION_UP">突破买入/卖出（涨到或超过这个价才成交）</option><option value="CONDITION_DOWN">回落买入/卖出（跌到或低于这个价才成交）</option></select><small class="field-help" id="orderTypeHint">买入限价高于或等于现价时，可在开盘时段直接成交。</small></label>
+              <label>股票代码<div class="quote-input"><input id="orderSymbol" maxlength="12" placeholder="600519" required><button type="button" id="quoteBtn">查最新价</button></div></label>
+              <div class="form-row"><label><span id="orderPriceLabel">限价</span><input id="orderPrice" type="number" min="0.001" step="0.001" placeholder="0.000" required></label><label>数量（股/份）<input id="orderQuantity" type="number" min="1" step="1" value="100" required></label></div>
+              <div class="form-row"><label>止损保护价<input id="orderStop" type="number" min="0" step="0.001" placeholder="选填"></label><label>第一止盈目标<input id="orderTarget1" type="number" min="0" step="0.001" placeholder="选填"></label></div>
+              <label>第二止盈目标<input id="orderTarget2" type="number" min="0" step="0.001" placeholder="选填"></label>
+              <div class="ticket-estimate"><span>预估金额</span><strong id="orderEstimate">¥0.00</strong><small>挂单不扣钱，真正成交时才会算手续费和滑点</small></div>
               <button class="button trade-buy" id="submitOrderBtn" type="submit">提交买入挂单</button>
             </form>
           </article>
           <article class="panel account-detail">
-            <div class="panel-head"><div><h2>账户资金</h2><p>总资产、可用现金与盈亏明细</p></div><span class="paper-label">初始资金 <b id="paperInitialCash">¥500,000</b></span></div>
+            <div class="panel-head"><div><h2>账户资金</h2><p>总资产、可用现金与已赚/浮盈明细</p></div><span class="paper-label">初始资金 <b id="paperInitialCash">¥500,000</b></span></div>
             <div class="account-hero"><small>账户总资产</small><strong id="paperEquity">¥0.00</strong><span id="paperReturn">+0.00%</span></div>
-            <div class="account-breakdown"><div><small>可用现金</small><strong id="paperCash">¥0.00</strong></div><div><small>持仓市值</small><strong id="paperMarketValue">¥0.00</strong></div><div><small>已实现盈亏</small><strong id="paperRealized">¥0.00</strong></div><div><small>浮动盈亏</small><strong id="paperUnrealized">¥0.00</strong></div></div>
-            <div class="auto-card"><div><span class="automation-orb"><svg><use href="#i-radar"/></svg></span><div><strong>规则自动交易</strong><p>收盘自动选股挂单，盘中每10秒盯盘止盈止损</p></div></div><button class="button secondary" id="paperAutoBtn">启用自动交易</button></div>
+            <div class="account-breakdown"><div><small>可用现金</small><strong id="paperCash">¥0.00</strong></div><div><small>持仓市值</small><strong id="paperMarketValue">¥0.00</strong></div><div><small>已落袋盈亏</small><strong id="paperRealized">¥0.00</strong></div><div><small>持仓浮盈亏</small><strong id="paperUnrealized">¥0.00</strong></div></div>
+            <div class="auto-card"><div><span class="automation-orb"><svg><use href="#i-radar"/></svg></span><div><strong>自动交易开关</strong><p>收盘自动挑股票挂单，盘中每10秒盯着止盈止损</p></div></div><button class="button secondary" id="paperAutoBtn">启用自动交易</button></div>
           </article>
         </div>
-        <article class="panel table-panel"><div class="panel-head"><div><h2>持仓管理</h2><p>查看持仓盈亏、T+1可卖数量并支持一键平仓</p></div></div><div class="table-scroll"><table><thead><tr><th>股票</th><th>持仓 / 可卖</th><th>成本</th><th>最新</th><th>市值</th><th>盈亏</th><th>保护价</th><th>第一目标</th><th>第二目标</th><th>操作</th></tr></thead><tbody id="paperPositions"></tbody></table></div></article>
-        <article class="panel table-panel"><div class="panel-head"><div><h2>待成交委托</h2><p>开盘时段每10秒检查，到价自动成交，可随时撤单</p></div></div><div class="table-scroll"><table><thead><tr><th>编号</th><th>股票</th><th>方向</th><th>来源</th><th>数量</th><th>委托规则</th><th>保护价</th><th>第一 / 第二目标</th><th>评分</th><th>创建时间</th><th>操作</th></tr></thead><tbody id="pendingOrders"></tbody></table></div></article>
+        <article class="panel table-panel"><div class="panel-head"><div><h2>持仓管理</h2><p>查看盈亏、今日可卖数量，支持按最新价一键卖出</p></div></div><div class="table-scroll"><table><thead><tr><th>股票</th><th>持仓 / 今日可卖</th><th>成本价</th><th>最新价</th><th>市值</th><th>盈亏</th><th>止损保护价</th><th>阶段一规则</th><th>阶段二 / 退出规则</th><th>操作</th></tr></thead><tbody id="paperPositions"></tbody></table></div></article>
+        <article class="panel table-panel"><div class="panel-head"><div><h2>等待成交的挂单</h2><p>开盘时段每10秒检查一次，到价自动成交，随时可撤</p></div></div><div class="table-scroll"><table><thead><tr><th>单号</th><th>股票</th><th>买卖</th><th>来源</th><th>数量</th><th>触发条件</th><th>止损保护价</th><th>第一 / 第二目标</th><th>评分</th><th>下单时间</th><th>操作</th></tr></thead><tbody id="pendingOrders"></tbody></table></div></article>
       </section>
 
       <section class="view" id="view-orders">
-        <div class="section-toolbar"><div><h2>订单与成交</h2><p>查看历史成交明细、全部委托和系统日志</p></div><div class="segmented"><button class="active" data-order-tab="trades">成交明细</button><button data-order-tab="orders">全部委托</button><button data-order-tab="events">系统日志</button></div></div>
-        <article class="panel table-panel order-tab active" id="tab-trades"><div class="table-scroll"><table><thead><tr><th>成交时间</th><th>股票</th><th>方向</th><th>价格</th><th>数量</th><th>成交额</th><th>佣金</th><th>印花税</th><th>实现盈亏</th><th>原因</th></tr></thead><tbody id="tradeHistory"></tbody></table></div></article>
-        <article class="panel table-panel order-tab" id="tab-orders"><div class="table-scroll"><table><thead><tr><th>编号</th><th>创建时间</th><th>股票</th><th>方向</th><th>类型</th><th>数量</th><th>委托/触发价</th><th>状态</th><th>来源</th><th>说明</th></tr></thead><tbody id="orderHistory"></tbody></table></div></article>
+        <div class="section-toolbar"><div><h2>订单与成交</h2><p>查每一笔成交账单、挂单状态和系统运行记录</p></div><div class="segmented"><button class="active" data-order-tab="trades">成交账单</button><button data-order-tab="orders">全部挂单</button><button data-order-tab="events">运行日志</button></div></div>
+        <article class="panel table-panel order-tab active" id="tab-trades"><div class="table-scroll"><table><thead><tr><th>成交时间</th><th>股票</th><th>买卖</th><th>成交价</th><th>数量</th><th>成交额</th><th>佣金</th><th>印花税</th><th>落袋盈亏</th><th>买卖原因</th></tr></thead><tbody id="tradeHistory"></tbody></table></div></article>
+        <article class="panel table-panel order-tab" id="tab-orders"><div class="table-scroll"><table><thead><tr><th>单号</th><th>下单时间</th><th>股票</th><th>买卖</th><th>方式</th><th>数量</th><th>设定价格</th><th>状态</th><th>来源</th><th>说明</th></tr></thead><tbody id="orderHistory"></tbody></table></div></article>
         <article class="panel event-list order-tab" id="tab-events"><div id="eventHistory"></div></article>
       </section>
 
       <section class="view" id="view-analytics">
-        <div class="section-toolbar"><div><h2>绩效分析</h2><p>统计已平仓盈亏、盈亏比与历史最大回撤</p></div><span class="filter-pill">全周期</span></div>
-        <div class="analytics-cards"><article><small>已平仓交易</small><strong id="analyticsTrades">0</strong></article><article><small>平均盈利</small><strong id="analyticsAvgWin">¥0</strong></article><article><small>平均亏损</small><strong id="analyticsAvgLoss">¥0</strong></article><article><small>赚亏金额比</small><strong id="analyticsPF">—</strong></article><article><small>历史最大下跌</small><strong id="analyticsDD">0%</strong></article></div>
-        <div class="analytics-oos-cards"><article><small>单笔最差净值亏损</small><strong id="analyticsWorstLossPct">0.00%</strong><em id="analyticsWorstLossSub">暂无亏损平仓</em></article><article><small>单笔均亏 / 均盈（占净值）</small><strong id="analyticsAvgPctPair">0.00% / +0.00%</strong><em id="analyticsAvgPctSub">按平仓时账户总资产折算</em></article><article><small>熊市双引擎 vs 纯空仓（净差额）</small><strong id="analyticsBearVsCash">—</strong><em id="analyticsBearVsCashSub">纯空仓同期基准 0.00%</em></article><article><small>熊市持仓期最大回撤 vs 空仓 0%</small><strong id="analyticsBearDD">—</strong><em id="analyticsBearStatsSub">暂无熊市防御记录</em></article></div>
-        <div class="dashboard-grid analytics-grid"><article class="panel"><div class="panel-head chart-panel-head"><div><h2>账户走势与历史下跌</h2><p>历史净值与回撤曲线</p></div><div class="chart-range" data-equity-range><button class="active" data-range="1h">1h</button><button data-range="today">今天</button><button data-range="7d">7天</button><button data-range="30d">30天</button><button data-range="all">全部</button></div></div><div class="chart-wrap tall interactive-chart"><canvas id="analyticsEquityChart"></canvas><div class="chart-tooltip" id="analyticsEquityTooltip"></div></div><div class="chart-navigator"><span id="analyticsEquityWindowLabel">最近 1 小时</span><input id="analyticsEquityScroll" type="range" min="0" max="0" value="0" aria-label="拖动查看其他时间"><button data-equity-latest>回到最新</button></div></article><article class="panel"><div class="panel-head"><div><h2>每笔已实现盈亏</h2><p>每次卖出后的净盈亏</p></div></div><div class="chart-wrap tall"><canvas id="tradePnlChart"></canvas></div></article></div>
+        <div class="section-toolbar"><div><h2>绩效分析</h2><p>看看一共赚了多少、单笔最差亏多少、熊市避险划不划算</p></div><span class="filter-pill">全部记录</span></div>
+        <div class="analytics-cards"><article><small>已卖出笔数</small><strong id="analyticsTrades">0</strong></article><article><small>平均每笔盈利</small><strong id="analyticsAvgWin">¥0</strong></article><article><small>平均每笔亏损</small><strong id="analyticsAvgLoss">¥0</strong></article><article><small>赚亏金额比</small><strong id="analyticsPF">—</strong></article><article><small>历史最大下跌</small><strong id="analyticsDD">0%</strong></article></div>
+        <div class="analytics-oos-cards"><article><small>单笔最惨亏了总资产多少</small><strong id="analyticsWorstLossPct">0.00%</strong><em id="analyticsWorstLossSub">还没有亏损卖出记录</em></article><article><small>平均每笔亏 / 赚（占总资产）</small><strong id="analyticsAvgPctPair">0.00% / +0.00%</strong><em id="analyticsAvgPctSub">按卖出当时的账户总资产折算</em></article><article><small>熊市避险比纯空仓多赚/少赚</small><strong id="analyticsBearVsCash">—</strong><em id="analyticsBearVsCashSub">对比同期纯拿现金 0.00%</em></article><article><small>熊市持仓期最大下跌</small><strong id="analyticsBearDD">—</strong><em id="analyticsBearStatsSub">还没有熊市避险记录</em></article></div>
+        <div class="dashboard-grid analytics-grid"><article class="panel"><div class="panel-head chart-panel-head"><div><h2>账户净值走势</h2><p>总资产随时间的变化（可拖动下方滑块回看）</p></div><div class="chart-range" data-equity-range><button class="active" data-range="1h">1h</button><button data-range="today">今天</button><button data-range="7d">7天</button><button data-range="30d">30天</button><button data-range="all">全部</button></div></div><div class="chart-wrap tall interactive-chart"><canvas id="analyticsEquityChart"></canvas><div class="chart-tooltip" id="analyticsEquityTooltip"></div></div><div class="chart-navigator"><span id="analyticsEquityWindowLabel">最近 1 小时</span><input id="analyticsEquityScroll" type="range" min="0" max="0" value="0" aria-label="拖动查看其他时间"><button data-equity-latest>回到最新</button></div></article><article class="panel"><div class="panel-head"><div><h2>每笔卖出的实际盈亏</h2><p>绿色赚、红色亏，一眼看清每次交易结果</p></div></div><div class="chart-wrap tall"><canvas id="tradePnlChart"></canvas></div></article></div>
       </section>
 
       <section class="view" id="view-settings">
-        <div class="section-toolbar"><div><h2>策略与系统设置</h2><p>切换运行策略，调整仓位、板块权限与风控参数</p></div></div>
+        <div class="section-toolbar"><div><h2>策略与系统设置</h2><p>选择自动或手动跑哪套策略，调整仓位、板块权限和交易费用</p></div></div>
         <article class="panel strategy-selector">
-          <div class="panel-head strategy-control-head"><div><h2>选择运行策略</h2><p>开启自动后由系统按 80% 主策略 + 20% 热盘机动龙头协同运行；关闭后可手动指定单策略</p></div><div class="strategy-head-actions"><span class="strategy-environment" id="strategyEnvironment">读取A500环境</span><label class="strategy-auto-switch" title="开启后按大盘强弱自动切换主策略，短线转热时同步跑人气龙头超短，熊市自动转防守"><span><b>自动策略</b><small id="strategyAutoText">读取中</small></span><input id="strategyAutoToggle" type="checkbox"><i></i></label></div></div>
-          <div class="recommendation-box" id="strategyRecommendation"><strong>策略推荐读取中</strong><p>等待读取A500已收盘日K。</p></div>
+          <div class="panel-head strategy-control-head"><div><h2>选择运行策略</h2><p>打开自动后，8成资金按大盘强弱自动换策略，2成留给短线热盘抓龙头；关掉后可以自己选一套单跑</p></div><div class="strategy-head-actions"><span class="strategy-environment" id="strategyEnvironment">正在看大盘环境</span><label class="strategy-auto-switch" title="打开后按大盘强弱自动切换主策略，短线火热时同步抓人气龙头，大盘走熊时自动转入国债+黄金避险"><span><b>自动选策略</b><small id="strategyAutoText">读取中</small></span><input id="strategyAutoToggle" type="checkbox"><i></i></label></div></div>
+          <div class="recommendation-box" id="strategyRecommendation"><strong>正在判断今天该跑哪套策略</strong><p>等待读取中证A500收盘数据。</p></div>
           <div class="strategy-card-grid" id="strategyCards"></div>
-          <p class="strategy-switch-note" id="strategySwitchNote">全天候自动协同：80% 主策略随大盘自动切换，短线转热时用 20% 机动仓并行运行人气龙头超短。</p>
+          <p class="strategy-switch-note" id="strategySwitchNote">全自动模式：8成主资金随大盘强弱自动切换，短线火热时同步用2成机动资金抓人气龙头。</p>
         </article>
         <div class="settings-layout">
           <form class="panel settings-form" id="settingsForm">
-            <div class="settings-group"><div><h3>仓位与风险</h3><p>控制基础单笔风险、单票仓位上限和账户总持仓上限；自动模式下主策略占 80% 均等分仓（趋势最多 5 只），热盘预留 20% 机动仓给人气龙头短线，并按近 20 日账户波动自动调节仓位大小。</p></div><div class="settings-fields"><label>单笔风险比例<input id="settingRisk" type="number" step="0.01" min="0.01" max="10" required><span>%</span></label><label>单票仓位上限<input id="settingPosition" type="number" step="0.01" min="0.01" max="100" required><span>%</span></label><label>最大同时持仓<input id="settingMaxPositions" type="number" step="1" min="1" max="100" required><span>只</span></label></div></div>
-            <div class="settings-group compact"><div><h3>严格换仓保护</h3><p>开启后，平时切策略会先清完旧主策略持仓再买新策略（切入熊市直接软切换不卡单，并行的人气龙头不受影响）。</p></div><label class="switch"><input id="settingStrictSwitch" type="checkbox"><i></i></label></div>
-            <div class="settings-group board-permissions"><div><h3>可交易板块权限</h3><p>默认只做沪深主板；开启后才扫描和买入对应板块，关闭不影响卖出老仓。</p></div><div class="permission-switches"><label><span><b>创业板交易权限</b><small>允许买入 300/301/302 开头股票（±20% 涨跌幅，自动轻仓补位）</small></span><span class="switch"><input id="settingChinext" type="checkbox"><i></i></span></label><label><span><b>科创板交易权限</b><small>允许买入 688/689 开头股票（±20% 涨跌幅，200 股起买）</small></span><span class="switch"><input id="settingStarMarket" type="checkbox"><i></i></span></label></div></div>
-            <div class="settings-group"><div><h3>交易费用</h3><p>设置股票佣金、印花税和成交滑点（万分之一为单位，如 10 即 0.1%），计入净值盈亏；国债/黄金 ETF 按免印花税、万一佣金及 3bp 滑点单独计费。</p></div><div class="settings-fields"><label>佣金率<input id="settingCommission" type="number" step="0.0001" min="0" max="10" required><span>%</span></label><label>最低佣金<input id="settingMinCommission" type="number" step="0.01" min="0" max="10000" required><span>元</span></label><label>卖出印花税<input id="settingStamp" type="number" step="0.0001" min="0" max="10" required><span>%</span></label><label>成交滑点<input id="settingSlippage" type="number" step="0.01" min="0" max="5000" required><span>万分之</span></label></div></div>
-              <div class="settings-group"><div><h3>止盈与止损</h3><p>用于手动单与默认止损上限；自动策略按各自内置规则执行（趋势 -9% 封顶 / 达第一目标不卖半改保本并按 14:45 破 5 日线跟踪、龙头 -7% / 封板续持与炸板退出、熊市恐慌反弹 -6% 硬止损、F5 国债/黄金 ETF 按逆波调仓不设股票硬止损）。</p></div><div class="settings-fields"><label>第一目标卖出比例<input id="settingTp1Exit" type="number" step="1" min="0" max="99" required><span>%</span></label><label>手动单盈利保本倍数<input id="settingBreakevenR" type="number" step="0.01" min="0.01" max="100" required><span>倍</span></label><label>最大亏损百分比<input id="settingHardStopLoss" type="number" step="0.01" min="0" max="99" required><span>%</span></label><label>按近14日平均波动设置保护距离<input id="settingHardStopAtr" type="number" step="0.01" min="0" max="100" required><span>倍</span></label></div></div>
-            <div class="settings-group compact"><div><h3>A股T+1限制</h3><p>开启后，当天买入的股票次日才能卖出（上交所 T+0 国债/黄金/货币 ETF 按规则支持当日卖出）。</p></div><label class="switch"><input id="settingT1" type="checkbox"><i></i></label></div>
-            <div class="form-actions"><button class="button primary" type="submit">保存参数</button></div>
+            <div class="settings-group"><div><h3>仓位与风险上限</h3><p>控制默认每笔最多愿意亏多少、单只股票最多买多少、同时最多拿几只。自动模式下，8成主仓均等分摊（趋势最多5只，且未保本趋势股的止损总风险封顶在总资金 4.5% 以内），2成留给热盘龙头，还会按近20天账户起伏自动缩仓。</p></div><div class="settings-fields"><label>单笔最大亏损预算<input id="settingRisk" type="number" step="0.01" min="0.01" max="10" required><span>%</span></label><label>单只股票最高仓位<input id="settingPosition" type="number" step="0.01" min="0.01" max="100" required><span>%</span></label><label>最多同时持有<input id="settingMaxPositions" type="number" step="1" min="1" max="100" required><span>只</span></label></div></div>
+            <div class="settings-group compact"><div><h3>先卖旧策略再买新策略</h3><p>打开后，平时换主策略时会先等旧仓在次日开盘卖干净，再去买新策略的股票（进入熊市防守会直接切换不卡单，你手动买的股票不受影响）。</p></div><label class="switch"><input id="settingStrictSwitch" type="checkbox"><i></i></label></div>
+            <div class="settings-group board-permissions"><div><h3>可买板块权限</h3><p>默认只买沪深主板；打开后才会把创业板或科创板纳入选股，关掉不影响卖出手里已有的老股票。</p></div><div class="permission-switches"><label><span><b>允许买创业板</b><small>包含 300/301/302 开头股票（涨跌幅 ±20%，系统会自动放轻仓位）</small></span><span class="switch"><input id="settingChinext" type="checkbox"><i></i></span></label><label><span><b>允许买科创板</b><small>包含 688/689 开头股票（涨跌幅 ±20%，按规则 200 股起买）</small></span><span class="switch"><input id="settingStarMarket" type="checkbox"><i></i></span></label></div></div>
+            <div class="settings-group"><div><h3>模拟手续费与滑点</h3><p>设置买股票的佣金、印花税和买卖价格偏差（滑点按万分之一计，比如填 5 就是万分之五）；国债和黄金ETF按免印花税、万一佣金、万分之三滑点单独算。</p></div><div class="settings-fields"><label>佣金比例<input id="settingCommission" type="number" step="0.0001" min="0" max="10" required><span>%</span></label><label>单笔最低佣金<input id="settingMinCommission" type="number" step="0.01" min="0" max="10000" required><span>元</span></label><label>卖出印花税<input id="settingStamp" type="number" step="0.0001" min="0" max="10" required><span>%</span></label><label>成交滑点<input id="settingSlippage" type="number" step="0.01" min="0" max="5000" required><span>万分之</span></label></div></div>
+              <div class="settings-group"><div><h3>止盈与止损规则</h3><p>下面参数主要用于手动单和兜底保护；自动策略按各自成熟纪律执行（趋势最多亏9%止损、到第一目标不卖半改成本保本并每天14:45跌破5日线走；龙头最多亏7%、封死涨停继续拿、炸板按时间走；熊市抄底最多亏6%；国债/黄金避险ETF随波动自动调比，不设股票式硬止损）。</p></div><div class="settings-fields"><label>到第一目标卖出比例<input id="settingTp1Exit" type="number" step="1" min="0" max="99" required><span>%</span></label><label>手动单赚几倍风险后保本<input id="settingBreakevenR" type="number" step="0.01" min="0.01" max="100" required><span>倍</span></label><label>兜底最大亏损限制<input id="settingHardStopLoss" type="number" step="0.01" min="0" max="99" required><span>%</span></label><label>按近14天波动设止损距离<input id="settingHardStopAtr" type="number" step="0.01" min="0" max="100" required><span>倍</span></label></div></div>
+            <div class="settings-group compact"><div><h3>遵守 A 股 T+1 规则</h3><p>打开后，今天买的股票必须明天才能卖（上交所国债、黄金、货币ETF按交易所规则当天可买卖）。</p></div><label class="switch"><input id="settingT1" type="checkbox"><i></i></label></div>
+            <div class="form-actions"><button class="button primary" type="submit">保存设置</button></div>
           </form>
-          <aside class="panel danger-zone"><span class="danger-icon">!</span><h3>重置账户</h3><p>清空当前持仓、订单、成交和净值记录，并恢复为指定的初始资金。</p><label>新的初始资金<input id="resetCash" type="number" min="10000" step="10000" value="500000"></label><button class="button danger" id="resetAccountBtn">重置全部数据</button></aside>
+          <aside class="panel danger-zone"><span class="danger-icon">!</span><h3>清空重来（重置账户）</h3><p>清空现在所有持仓、挂单、成交账单和净值记录，按下面填的金额重新开始模拟。</p><label>新的初始本金<input id="resetCash" type="number" min="10000" step="10000" value="500000"></label><button class="button danger" id="resetAccountBtn">清空并重置账户</button></aside>
         </div>
       </section>
     </main>
   </div>
 
   <div class="toast-stack" id="toastStack"></div>
-  <div class="modal-backdrop" id="confirmModal"><div class="modal"><div class="modal-icon">!</div><h3>确认重置账户？</h3><p>当前持仓、挂单、成交和净值记录都会被清空，确认继续吗？</p><div><button class="button secondary" data-modal-close>取消</button><button class="button danger" id="confirmResetBtn">确认重置</button></div></div></div>
-    <script src="/app.js?v=20261215-range2"></script>
+  <div class="modal-backdrop" id="confirmModal"><div class="modal"><div class="modal-icon">!</div><h3>确认清空重来？</h3><p>当前持仓、挂单、成交账单和净值曲线都会被彻底清空，无法恢复，确定要重置吗？</p><div><button class="button secondary" data-modal-close>先不重置</button><button class="button danger" id="confirmResetBtn">确认清空重置</button></div></div></div>
+    <script src="/app.js?v=20261229-plain"></script>
 </body>
 </html>
