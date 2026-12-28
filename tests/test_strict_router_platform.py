@@ -57,7 +57,7 @@ def _settings(tmp_path) -> PaperTradingSettings:
 
 
 def test_checked_in_config_activates_strict_router_profile():
-    config = load_config("config.json")
+    config = load_config("config.example.json")
     assert config.profile == "strict_single_cash_gate_405"
     assert config.confirmation_timeframe is None
     assert config.market_scan.min_raw_trade_score == 103

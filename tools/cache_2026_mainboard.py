@@ -19,7 +19,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--meta",
-        default=r"..\A股本地量化预测模型\data\raw\stock_meta.parquet",
+        default="data/raw/stock_meta.parquet",
     )
     parser.add_argument(
         "--output", default=str(ROOT / "cache" / "research_2026_mainboard")

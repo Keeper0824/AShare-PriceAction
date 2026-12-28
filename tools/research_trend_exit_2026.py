@@ -85,11 +85,11 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--stocks-dir",
-        default=r"..\A股本地量化预测模型\data\raw\stocks",
+        default="data/raw/stocks",
     )
     parser.add_argument(
         "--meta",
-        default=r"..\A股本地量化预测模型\data\raw\stock_meta.parquet",
+        default="data/raw/stock_meta.parquet",
     )
     parser.add_argument("--start", default="2026-01-01")
     parser.add_argument("--end", default="2026-12-31")
