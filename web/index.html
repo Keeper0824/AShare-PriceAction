@@ -105,7 +105,7 @@
           <article class="panel risk-panel">
             <div class="panel-head"><div><h2>风控状态</h2><p>大盘冷暖与仓位护栏</p></div><span class="safe-badge regime-normal" id="riskStateBadge"><svg><use href="#i-shield"/></svg><b>正常</b></span></div>
             <div class="risk-meter"><div class="risk-ring" id="riskRing"><span id="riskUsage">0%</span></div><div><strong>当前已用仓位</strong><p>系统会按账户波动、大盘冷暖和单只上限自动控仓。</p></div></div>
-            <ul class="risk-list"><li><span>大盘状态(A500)</span><strong id="riskMarketState">读取中</strong></li><li><span>当前买股规则</span><strong id="riskMarketPolicy">等待状态</strong></li><li><span>账户波动控仓</span><strong id="riskVolControl">读取中</strong></li><li><span>早盘情绪把关</span><strong id="riskOpenSentiment">待开盘检测</strong></li><li><span>资金怎么分配</span><strong id="riskActivitySizing">读取中</strong></li><li><span>单笔亏损预算</span><strong id="riskPerTrade">1.00%</strong></li><li><span>单只最高仓位</span><strong id="riskMaxPosition">主仓约15% / 龙头上限20%</strong></li><li><span>最多同时持有</span><strong id="riskMaxCount">趋势5只 / 小盘8只 + 龙头2只</strong></li></ul>
+            <ul class="risk-list"><li><span>大盘状态(A500)</span><strong id="riskMarketState">读取中</strong></li><li><span>当前买股规则</span><strong id="riskMarketPolicy">等待状态</strong></li><li><span>账户波动控仓</span><strong id="riskVolControl">读取中</strong></li><li><span>早盘情绪把关</span><strong id="riskOpenSentiment">待开盘检测</strong></li><li><span>资金怎么分配</span><strong id="riskActivitySizing">读取中</strong></li><li><span>单笔亏损预算</span><strong id="riskPerTrade">1.00%</strong></li><li><span>单只最高仓位</span><strong id="riskMaxPosition">主仓约15% / 龙头上限20%或10%</strong></li><li><span>最多同时持有</span><strong id="riskMaxCount">趋势5只 / 小盘8只 + 龙头2只</strong></li></ul>
           </article>
         </div>
 
@@ -175,14 +175,14 @@
       <section class="view" id="view-settings">
         <div class="section-toolbar"><div><h2>策略与系统设置</h2><p>选择自动或手动跑哪套策略，调整仓位、板块权限和交易费用</p></div></div>
         <article class="panel strategy-selector">
-          <div class="panel-head strategy-control-head"><div><h2>选择运行策略</h2><p>打开自动后，8成资金按大盘强弱自动换策略，2成留给短线热盘抓龙头；关掉后可以自己选一套单跑</p></div><div class="strategy-head-actions"><span class="strategy-environment" id="strategyEnvironment">正在看大盘环境</span><label class="strategy-auto-switch" title="打开后按大盘强弱自动切换主策略，短线火热时同步抓人气龙头，大盘走熊时自动转入国债+黄金避险"><span><b>自动选策略</b><small id="strategyAutoText">读取中</small></span><input id="strategyAutoToggle" type="checkbox"><i></i></label></div></div>
+          <div class="panel-head strategy-control-head"><div><h2>选择运行策略</h2><p>打开自动后，8成资金按大盘强弱自动换策略，并行龙头基础上限 20%，A500 低于 MA20 时降至 10%；关掉后可以自己选一套单跑</p></div><div class="strategy-head-actions"><span class="strategy-environment" id="strategyEnvironment">正在看大盘环境</span><label class="strategy-auto-switch" title="打开后按大盘强弱自动切换主策略，短线火热时同步抓人气龙头，大盘走熊时自动转入国债+黄金避险"><span><b>自动选策略</b><small id="strategyAutoText">读取中</small></span><input id="strategyAutoToggle" type="checkbox"><i></i></label></div></div>
           <div class="recommendation-box" id="strategyRecommendation"><strong>正在判断今天该跑哪套策略</strong><p>等待读取中证A500收盘数据。</p></div>
           <div class="strategy-card-grid" id="strategyCards"></div>
-          <p class="strategy-switch-note" id="strategySwitchNote">全自动模式：8成主资金随大盘强弱自动切换，短线火热时同步用2成机动资金抓人气龙头。</p>
+          <p class="strategy-switch-note" id="strategySwitchNote">全自动模式：8成主资金随大盘强弱自动切换，并行龙头基础上限 20%，A500 低于 MA20 时降至 10%。</p>
         </article>
         <div class="settings-layout">
           <form class="panel settings-form" id="settingsForm">
-            <div class="settings-group"><div><h3>仓位与风险上限</h3><p>控制默认每笔最多愿意亏多少、单只股票最多买多少、同时最多拿几只。自动模式下，8成主仓均等分摊（趋势最多5只，且未保本趋势股的止损总风险封顶在总资金 4.5% 以内），2成留给热盘龙头，还会按近20天账户起伏自动缩仓。</p></div><div class="settings-fields"><label>单笔最大亏损预算<input id="settingRisk" type="number" step="0.01" min="0.01" max="10" required><span>%</span></label><label>单只股票最高仓位<input id="settingPosition" type="number" step="0.01" min="0.01" max="100" required><span>%</span></label><label>最多同时持有<input id="settingMaxPositions" type="number" step="1" min="1" max="100" required><span>只</span></label></div></div>
+            <div class="settings-group"><div><h3>仓位与风险上限</h3><p>控制默认每笔最多愿意亏多少、单只股票最多买多少、同时最多拿几只。自动模式下，8成主仓均等分摊（趋势最多5只，且未保本趋势股的止损总风险封顶在总资金 4.5% 以内），并行龙头基础上限 20%，A500 低于 MA20 时降至 10%，还会按近20天账户起伏自动缩仓。</p></div><div class="settings-fields"><label>单笔最大亏损预算<input id="settingRisk" type="number" step="0.01" min="0.01" max="10" required><span>%</span></label><label>单只股票最高仓位<input id="settingPosition" type="number" step="0.01" min="0.01" max="100" required><span>%</span></label><label>最多同时持有<input id="settingMaxPositions" type="number" step="1" min="1" max="100" required><span>只</span></label></div></div>
             <div class="settings-group compact"><div><h3>先卖旧策略再买新策略</h3><p>打开后，平时换主策略时会先等旧仓在次日开盘卖干净，再去买新策略的股票（进入熊市防守会直接切换不卡单，你手动买的股票不受影响）。</p></div><label class="switch"><input id="settingStrictSwitch" type="checkbox"><i></i></label></div>
             <div class="settings-group board-permissions"><div><h3>可买板块权限</h3><p>默认只买沪深主板；打开后才会把创业板或科创板纳入选股，关掉不影响卖出手里已有的老股票。</p></div><div class="permission-switches"><label><span><b>允许买创业板</b><small>包含 300/301/302 开头股票（涨跌幅 ±20%，系统会自动放轻仓位）</small></span><span class="switch"><input id="settingChinext" type="checkbox"><i></i></span></label><label><span><b>允许买科创板</b><small>包含 688/689 开头股票（涨跌幅 ±20%，按规则 200 股起买）</small></span><span class="switch"><input id="settingStarMarket" type="checkbox"><i></i></span></label></div></div>
             <div class="settings-group"><div><h3>模拟手续费与滑点</h3><p>设置买股票的佣金、印花税和买卖价格偏差（滑点按万分之一计，比如填 5 就是万分之五）；国债和黄金ETF按免印花税、万一佣金、万分之三滑点单独算。</p></div><div class="settings-fields"><label>佣金比例<input id="settingCommission" type="number" step="0.0001" min="0" max="10" required><span>%</span></label><label>单笔最低佣金<input id="settingMinCommission" type="number" step="0.01" min="0" max="10000" required><span>元</span></label><label>卖出印花税<input id="settingStamp" type="number" step="0.0001" min="0" max="10" required><span>%</span></label><label>成交滑点<input id="settingSlippage" type="number" step="0.01" min="0" max="5000" required><span>万分之</span></label></div></div>
@@ -198,6 +198,6 @@
 
   <div class="toast-stack" id="toastStack"></div>
   <div class="modal-backdrop" id="confirmModal"><div class="modal"><div class="modal-icon">!</div><h3>确认清空重来？</h3><p>当前持仓、挂单、成交账单和净值曲线都会被彻底清空，无法恢复，确定要重置吗？</p><div><button class="button secondary" data-modal-close>先不重置</button><button class="button danger" id="confirmResetBtn">确认清空重置</button></div></div></div>
-    <script src="/app.js?v=20261229-plain"></script>
+    <script src="/app.js?v=20261230-c03"></script>
 </body>
 </html>

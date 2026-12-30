@@ -17,7 +17,7 @@ PA Rule Engine turns rule-based A-share trading discipline into a self-contained
     - **Trend Pullback**: Mainboard stocks (free-float market cap >= 5B CNY) pulling back to the 20-day moving average, morning breakout entry before 10:40, portfolio open-risk cap (4.5% across un-breakeven positions), -9% stop cap, breakeven + 14:45 MA5 exit, and +25%/-15% profit trail.
     - **Small-Cap Reversal**: Weekly locked pool (2%–12% free-float cap percentile), anti-falling-knife open filter, and volume-stagnation take-profit during non-bear weak sideways regimes.
     - **Bear Defensive Dual Engine**: Allocates 85% of free cash into SSE T+0 Treasury (`511010`) and Gold (`518880`) ETFs weighted by 60-day inverse volatility with a 60-day moving-average momentum tilt and low-turnover deadbands, with instant T+0 pro-rata liquidation when panic capitulation rebounds or hot-bear dragon trades trigger.
-  - **20% Tactical Sleeve — Dragon Ultrashort**: Activates during hot short-term sentiment regimes (up to 45% in hot-bear windows), ranking front-runner leaders with peer limit-up resonance and strict intraday board/time-window exits.
+  - **Dragon Ultrashort (20% parallel budget, 10% under C03)**: Activates during hot short-term sentiment regimes (up to 45% in hot-bear windows), ranking front-runner leaders with peer limit-up resonance and strict intraday board/time-window exits.
   - **Overnight Idle Cash Sweep**: Accrues conservative overnight yield referencing SSE money-market ETF `511880` without locking intraday buying power.
 - **Execution & Accounting Guardrails**
   - Strict A-share **T+1** stock rules (and SSE **T+0** ETF rules), 100-share lot sizing (200-share minimum for STAR Market when enabled), configurable commission, stamp duty, and slippage.
@@ -33,6 +33,14 @@ PA Rule Engine turns rule-based A-share trading discipline into a self-contained
 
 ---
 
+## C03 parallel sizing (2026-12-30)
+
+When automatic routing selects Trend Pullback or Small-Cap Reversal, the parallel Dragon sleeve uses the signal day's existing entry MA filter (`entry_ma_blocked`). By default the filter triggers when the CSI A500 closes strictly below its 20-day moving average. A close on the average leaves the full budget available.
+
+For hot-market entries, apply portfolio volatility scaling and round both the per-order target and the aggregate Dragon cap to four decimal places as fractions of equity. If the filter triggers, halve each value once and round to six decimal places. At a volatility multiplier of 0.8 the default 20% budget becomes 16%, then 8% under C03. Existing Dragon holdings count against the cap. C03 does not force a sale.
+
+The 80% core allocation, combined exposure limit, two-position limit, bear-market sizing and standalone mode keep their original rules. The dashboard shows the base limit and the volatility adjustment separately. Section 5.1 of the revised v7.0 manual compares two historical C03 simulations with different equity slippage and sentiment signal timing assumptions. Both used the research sample.
+
 ## Quick Start (Windows / Python 3.11+)
 
 ### 1. Clone the repository
@@ -40,8 +48,8 @@ PA Rule Engine turns rule-based A-share trading discipline into a self-contained
 Use the `release` branch for the lean standalone runtime, or `main` if you also want the test suite and engineering utilities:
 
 ```powershell
-git clone -b release https://github.com/Keeper0824/PA_Rule_Engine.git
-cd PA_Rule_Engine
+git clone -b release https://github.com/Keeper0824/AShare-PriceAction.git
+cd AShare-PriceAction
 ```
 
 ### 2. Create a virtual environment and install dependencies
@@ -111,17 +119,19 @@ Recommended workflow: develop and test in `dev` -> merge verified changes into `
 
 ### Running Tests (`main` branch)
 
-On the `main` engineering branch, install test dependencies and run both the Python and frontend verification suites:
+Run the C03 regression tests and frontend checks from a clean checkout of `main`. Some legacy research tests also depend on archived modules outside the public tree.
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install pytest numpy
-.\.venv\Scripts\python.exe -m pytest -p no:cacheprovider
+.\.venv\Scripts\python.exe -m pytest -p no:cacheprovider tests/test_c03_parallel_dragon.py
 node --check web/app.js
 node tests/test_scan_banner.cjs
 ```
 
+With the archived research dependencies available, run the full Python suite with `.\.venv\Scripts\python.exe -m pytest -p no:cacheprovider`.
+
 ```text
-PA_Rule_Engine/
+AShare-PriceAction/
 ├── pa_rule_engine/          # Core scanner, regime router, strategies, paper broker, dashboard server
 ├── web/                     # Local web dashboard UI (index.html, app.js, styles.css)
 ├── tools/                   # Background launcher and daily live-audit reconciler
