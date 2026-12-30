@@ -292,6 +292,11 @@ function computeBearCppiState(bearInfo) {
   return { capPct, dd, win, latest };
 }
 
+function parallelDragonLimit(dragonInfo) {
+  const base = finiteNum(dragonInfo?.global_dragon_cap_pct, 20);
+  return dragonInfo?.c03_reduced ? `${base / 2}%（C03 减半）` : `${base}%`;
+}
+
 function renderMarketRegime() {
   const regime = state.data?.market_regime || {};
   const engine = state.data?.engine || {};
@@ -330,7 +335,10 @@ function renderMarketRegime() {
   const bearInfo = engine.bear_cash_sleeve || {};
   const etfEnabled = Boolean(bearInfo.defensive_etf?.enabled);
   const heatHot = automatic && Boolean(bearInfo.heat_switch?.heat_hot || engine.dragon_ultrashort?.latest?.heat_hot);
-  const dragonParallelTag = heatHot && !isBearSleeve && !isPureCashPause ? ' + 同步抓热门龙头(2成仓)' : '';
+  const dragonParallelTag = heatHot && !isBearSleeve && !isPureCashPause ? ` + 并行龙头基础上限${parallelDragonLimit(engine.dragon_ultrashort)}` : '';
+  const c03Policy = engine.execution_strategy_key === 'small_cap_reversal'
+    ? 'A500 低于 MA20 · 小市值反转（最多8只）'
+    : 'A500 低于 MA20 · 趋势暂停新买';
   const policyText = !automatic
     ? `手动模式 · ${plainLanguage(control.active_label || strategyName(engine.execution_strategy_key))}`
     : isPureCashPause
@@ -341,17 +349,19 @@ function renderMarketRegime() {
           : (etfEnabled
             ? `熊市避险模式 · 85%闲钱买国债+黄金ETF，大跌恐慌时抄底反弹（股票上限 ${bearCppi.capPct}%）`
             : `熊市避险模式 · 稳健大盘 + 恐慌抄底反弹（总上限 ${bearCppi.capPct}%）`))
-        : regimeState === 'bear'
-          ? '大盘走熊 · 暂停买进攻股票'
-          : regimeState === 'bull'
-            ? `大盘偏强 · 主跑趋势回调${dragonParallelTag}`
-            : regimeState === 'sideways'
-              ? regime.transition_active
-                ? '刚走出熊市还在观察期 · 先用熊市避险'
-                : regime.entry_ma_blocked
-                  ? `大盘低于20日线 · 切小市值超跌反弹（最多8只）${dragonParallelTag}`
-                  : `大盘震荡 · 主跑趋势回调（只买上午达标股）${dragonParallelTag}`
-              : '大盘数据未齐 · 暂停自动开新仓';
+        : engine.dragon_ultrashort?.c03_reduced
+          ? c03Policy + dragonParallelTag
+          : regimeState === 'bear'
+            ? '大盘走熊 · 暂停买进攻股票'
+            : regimeState === 'bull'
+              ? `大盘偏强 · 主跑趋势回调${dragonParallelTag}`
+              : regimeState === 'sideways'
+                ? regime.transition_active
+                  ? '刚走出熊市还在观察期 · 先用熊市避险'
+                  : regime.entry_ma_blocked
+                    ? `大盘低于20日线 · 切小市值超跌反弹（最多8只）${dragonParallelTag}`
+                    : `大盘震荡 · 主跑趋势回调（只买上午达标股）${dragonParallelTag}`
+                : '大盘数据未齐 · 暂停自动开新仓';
   setText('#riskMarketPolicy', policyText);
   $('#riskMarketState').className = regimeState === 'bull' ? 'positive' : regimeState === 'sideways' ? 'warning-text' : regimeState === 'bear' ? 'negative' : '';
 }
@@ -419,9 +429,9 @@ function renderMetrics() {
         ? '单只最高20%（熊市短线龙头）'
         : (etfDefEnabled ? '85%闲钱配国债+黄金ETF / 抄底单只上限15%' : '18%（稳健大盘）/ 15%（恐慌抄底）'))
       : isTrend
-        ? (automatic ? `主仓单只约15.4%（5只均分）· 龙头上限20%${volScaleTag}` : '单只约19.2%（5只均分·手动）')
+        ? (automatic ? `主仓单只约15.4%（5只均分）· 龙头基础上限${parallelDragonLimit(engine.dragon_ultrashort)}${volScaleTag}` : '单只约19.2%（5只均分·手动）')
         : isSmall
-          ? (automatic ? `主仓单只约9.5%（最多8只）· 龙头上限20%${volScaleTag}` : '单只约11.9%（最多8只·手动）')
+          ? (automatic ? `主仓单只约9.5%（最多8只）· 龙头基础上限${parallelDragonLimit(engine.dragon_ultrashort)}${volScaleTag}` : '单只约11.9%（最多8只·手动）')
           : isDragonMode
             ? '单只最高25%（单跑龙头）'
             : `${num(baseMaxPosPct, 2)}%`
@@ -452,7 +462,7 @@ function renderMetrics() {
     const coreText = isSmall
       ? '8成主仓（小盘最多8只，每只约9.5%）'
       : '8成主仓（趋势最多5只，每只约15.4%）';
-    activityText = `${coreText} + 2成机动仓抓热门龙头${heatHot ? '（已启动）' : '（等短线转热）'}${volScaleTag}`;
+    activityText = `${coreText} + 热盘龙头基础上限${parallelDragonLimit(engine.dragon_ultrashort)}${heatHot ? '（已启动）' : '（等短线转热）'}${volScaleTag}`;
   } else {
     activityText = '手动模式（按单策略均分或上限算仓）';
   }
@@ -915,7 +925,7 @@ function dragonTelemetryHtml(dragonInfo, bearInfo) {
   const statusTxt = latest.as_of
     ? (hot ? `短线够热，已启动（昨涨停${lu}家 / 跌停${ld}家 / 最高${st}连板）` : `短线偏冷，暂不出手（昨涨停${lu}家 / 跌停${ld}家 / 最高${st}连板）`)
     : '等收盘检测（昨涨停≥45、跌停≤8且≥3连板才会启动）';
-  return `<div class="bear-sleeve-telemetry"><span><b>短线热盘状态</b> ${escapeHtml(statusTxt)}</span><span><b>次日候补名单</b> 冰点转暖 ${iceCnt} 只 / 龙头回调 ${fyCnt} 只（最多选前 ${finiteNum(dragonInfo.max_candidates, 8)} 只）</span><span><b>资金配额</b> 平时热盘占2成（最多2只）· 熊市热盘最高4.5成（最多3只）</span><span><b>卖出纪律</b> 跌7%硬止损 · 封死涨停继续拿 · 炸板按时间卖 · 满3天没板走</span></div>`;
+  return `<div class="bear-sleeve-telemetry"><span><b>短线热盘状态</b> ${escapeHtml(statusTxt)}</span><span><b>次日候补名单</b> 冰点转暖 ${iceCnt} 只 / 龙头回调 ${fyCnt} 只（最多选前 ${finiteNum(dragonInfo.max_candidates, 8)} 只）</span><span><b>资金配额</b> 并行龙头基础上限 ${parallelDragonLimit(dragonInfo)}（最多2只）· 熊市热盘最高4.5成（最多3只）</span><span><b>卖出纪律</b> 跌7%硬止损 · 封死涨停继续拿 · 炸板按时间卖 · 满3天没板走</span></div>`;
 }
 
 function renderStrategyControl() {
@@ -946,7 +956,7 @@ function renderStrategyControl() {
     const autoBadge = isBearHotDragon
       ? '<span class="auto-selected-badge">熊市热盘切换(最高45%)</span>'
       : item.parallel_active
-        ? '<span class="auto-selected-badge">热盘同步运行(20%机动仓)</span>'
+        ? `<span class="auto-selected-badge">热盘同步运行 · 基础上限 ${parallelDragonLimit(dragonInfo)}</span>`
         : (item.auto_selected ? '<span class="auto-selected-badge">自动正在使用</span>' : '');
     return `<article class="strategy-choice ${item.active ? 'active' : ''} ${item.recommended ? 'recommended' : ''} ${item.component ? 'component-strategy' : ''} ${item.auto_selected ? 'auto-selected' : ''} ${item.key === 'bear_cash_sleeve' ? 'strategy-bear-sleeve' : ''}">
     <div class="strategy-choice-head"><h3>${escapeHtml(item.label)}</h3><div class="strategy-card-badges">${autoBadge}${item.recommended ? '<span class="recommended-badge">推荐</span>' : ''}</div></div><span class="environment">${escapeHtml(plainLanguage(item.environment))}</span><p>${escapeHtml(plainLanguage(item.summary))}</p>
@@ -959,7 +969,7 @@ function renderStrategyControl() {
   $('#strategyCards').innerHTML = cards;
   const confirmationText = (router.confirmations || []).map(item => `${plainLanguage(item.label)}（${item.days}/${item.required_days}）`).join('；');
   const evaluationText = router.evaluation_date ? `判断数据日：${router.evaluation_date}` : '';
-  setText('#strategySwitchNote', automatic ? [evaluationText, confirmationText ? `换挡倒计时：${confirmationText}` : '全天候自动协同：80% 主仓在趋势回调/小市值反转/熊市防守间自动切换，短线转热时同步用 20% 机动仓运行人气龙头超短（手动仓不受影响）'].filter(Boolean).join(' · ') : '手动模式：切换仅撤销旧未成交买单，已有持仓和止损保护不变。');
+  setText('#strategySwitchNote', automatic ? [evaluationText, confirmationText ? `换挡倒计时：${confirmationText}` : '全天候自动协同：80% 主仓在趋势回调/小市值反转/熊市防守间自动切换，趋势和小市值模式下，热盘龙头基础上限 20%，A500 低于 MA20 时降至 10%（手动仓不受影响）'].filter(Boolean).join(' · ') : '手动模式：切换仅撤销旧未成交买单，已有持仓和止损保护不变。');
 }
 
 async function toggleAutomaticStrategy(event) {
@@ -968,7 +978,7 @@ async function toggleAutomaticStrategy(event) {
     event.target.checked = !enabled;
     return;
   }
-  if (enabled && !confirm('开启自动总控后，系统将按大盘强弱自动在趋势、小市值和熊市防守之间切换，短线转热时同步用 20% 机动仓跑人气龙头超短；旧挂单会撤销。确定开启？')) {
+  if (enabled && !confirm('开启自动总控后，系统将按大盘强弱自动在趋势、小市值和熊市防守之间切换，趋势和小市值模式下，热盘龙头基础上限 20%，A500 低于 MA20 时降至 10%；旧挂单会撤销。确定开启？')) {
     event.target.checked = false;
     return;
   }

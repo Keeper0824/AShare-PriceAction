@@ -704,6 +704,7 @@ class DashboardApplication:
                 snap_execution_strategy = str(self.execution_strategy)
                 snap_config = self.config
                 snap_portfolio_route = dict(self._portfolio_route or {})
+                snap_regime = dict(self._regime_state)
                 snap_router_snapshot = (
                     self._portfolio_router.snapshot()
                     if hasattr(self, "_portfolio_router")
@@ -775,7 +776,7 @@ class DashboardApplication:
                     and state["scan_status"].get("stage") in {"idle", "waiting", "complete", "partial"}):
                 state["scan_status"].update(stage="data_error",
                     message="上一次扫描行情覆盖不足95%，等待自动重试；旧榜单不能同步为新买单")
-            state["market_regime"] = dict(self._regime_state)
+            state["market_regime"] = snap_regime
             state["strategy_environment"] = dict(self._strategy_environment)
             recommendation = _portfolio_recommendation(
                 snap_portfolio_route,
@@ -856,7 +857,7 @@ class DashboardApplication:
             "strategy_key": snap_active_strategy,
             "strategy_version": (
                 "strict_single_cash_gate_scheme_c_e2_f5_bond_gold_etf+cash_sweep_511880+cash4d+"
-                "global_parallel_80_20_dragon_top16+yellow002_stratified_break+"
+                "global_parallel_80_20_dragon_top16+c03_ma20_half+yellow002_stratified_break+"
                 "trend_m3_am1040_ret20_atr_cap9+small_cap_v3_8slots_stagnation+"
                 "bear_f5_bond_gold_iv_cap3d_vwap_cppi_r180+open_sentiment_f8+five_layer_reg_guard"
             ),
@@ -867,7 +868,7 @@ class DashboardApplication:
                     "v9_composite_rank_ret20_low_atr",
                     "global_80_20_and_f8_sizing",
                 ],
-                "plain_language": "自动总控先按大盘强弱确定主策略（趋势回调/小市值反转/熊市双引擎），短线转热时同步用20%机动仓运行人气龙头超短；趋势回调按走势强度与低波动综合排序，仅上午10:40前触发突破",
+                "plain_language": "自动总控先按大盘强弱确定主策略（趋势回调/小市值反转/熊市双引擎），趋势和小市值模式下，热盘龙头基础上限20%，A500低于MA20时降至10%；趋势回调按走势强度与低波动综合排序，仅上午10:40前触发突破",
                 "score_policy": "保留技术形态与监管异动防雷门槛；趋势回调按动量低波排序并采用5只等权分仓（不做放量加杠杆），早盘09:30自动根据开盘情绪调节仓位",
                 "trend_raw_score": {
                     "strong_bull_min": int(self.config.market_scan.min_raw_trade_score),
@@ -1091,6 +1092,9 @@ class DashboardApplication:
                 "max_positions": int(self._dragon_config.max_positions),
                 "max_candidates": int(self._dragon_config.max_candidates),
                 "global_parallel_enabled": True,
+                "c03_reduced": automatic_mode and _c03_reduced(
+                    _effective_execution_strategy(snap_portfolio_route), snap_regime
+                ),
                 "global_dragon_cap_pct": round(
                     float(self._dragon_config.global_dragon_cap) * 100.0, 1
                 ),
@@ -5669,7 +5673,7 @@ class DashboardApplication:
             pvol_scale = float(pvol_ctrl.get("scale", 1.0))
 
             # Global Parallel Reserve: enrich hot-market DRAGON_ULTRASHORT candidates
-            # (20% reserve * pvol_scale, max 2 positions) independently of core route's MA20 block.
+            # (20% reserve * pvol_scale, max 2 positions) before the C03 adjustment.
             dragon_raw = [
                 opp
                 for opp in opportunities
@@ -5683,6 +5687,12 @@ class DashboardApplication:
                 if dragon_raw and bool((self._dragon_decision or {}).get("heat_hot"))
                 else []
             )
+            if _c03_reduced(route, state):
+                # C03 halves the already rounded, volatility-scaled budgets.
+                # Leave the core reserve, shared cap and position count intact.
+                for candidate in routed_dragon:
+                    for key in ("_target_allocation_pct", "_dragon_cap_pct"):
+                        candidate[key] = round(candidate[key] * 0.5, 6)
             if route == TREND and bool(state.get("entry_ma_blocked")):
                 return routed_dragon
             routed: list[dict[str, Any]] = []
@@ -6989,7 +6999,7 @@ class DashboardApplication:
                 title=title,
                 reasons=cand.reasons,
                 risks=(
-                    "平时热盘共享20%机动仓上限（最多2只），熊市热盘最高45%（最多3只），情绪一般时自动减半轻仓试错",
+                    "趋势或小市值模式下热盘龙头共享20%基础上限，A500低于MA20时降至10%（最多2只），熊市热盘最高45%（最多3只），情绪一般时自动减半轻仓试错",
                     "次日开盘/盘中超出有效区间，或早盘热门股普遍走弱时自动撤单",
                 ),
                 watch_for=(f"仅在{band_txt}区间内成交；封死涨停继续拿，上午深炸或15分钟未回封、下午炸板立刻卖",),
@@ -12684,6 +12694,11 @@ PURE_CASH_PAUSE_OVERLAYS = frozenset({"fast_exhaustion_cash", "fast_fade_cash"})
 
 def _route_overlay(route: Mapping[str, Any]) -> str:
     return str(route.get("environment_overlay") or route.get("overlay") or "")
+
+
+def _c03_reduced(route: str, regime: Mapping[str, Any]) -> bool:
+    """Apply the MA entry signal only to the parallel sleeve of these two routes."""
+    return route in (TREND, SMALL_REVERSAL) and bool(regime.get("entry_ma_blocked"))
 
 
 def _effective_execution_strategy(route: dict[str, Any]) -> str:
